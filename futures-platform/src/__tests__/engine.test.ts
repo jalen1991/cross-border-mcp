@@ -267,4 +267,54 @@ describe("Futures Quantitative Engine & Backtester", () => {
 
     expect(result.trades.some((trade) => trade.exitReason.includes("ATR 跟踪止损"))).toBe(true);
   });
+
+  it("does not reopen the same side on the stop bar or the next bar", () => {
+    const result = runBacktest({
+      symbol: "RB2610",
+      timeframe: "1h",
+      strategyId: "dual_ma",
+      params: getDefaultParams("dual_ma"),
+      initialCapital: 1_000_000,
+      positionSizingMode: "RISK_PCT",
+      fixedLots: 5,
+      riskPctPerTrade: 2,
+      slippageTicks: 1,
+      stopLossPct: 2.5,
+      takeProfitPct: 6,
+      trailingAtrMult: 1.5,
+      barCount: 360,
+    });
+    const protective = result.trades.filter((trade) =>
+      /ATR 跟踪止损|硬止损|风控止盈/.test(trade.exitReason)
+    );
+    expect(protective.length).toBeGreaterThan(0);
+    for (const trade of protective) {
+      const reopened = result.trades.find(
+        (next) =>
+          next.side === trade.side &&
+          (next.entryIndex === trade.exitIndex || next.entryIndex === trade.exitIndex + 1)
+      );
+      expect(reopened).toBeUndefined();
+    }
+  });
+
+  it("produces trades for the session-anchored R-Breaker", () => {
+    const result = runBacktest({
+      symbol: "RB2610",
+      timeframe: "1h",
+      strategyId: "r_breaker",
+      params: getDefaultParams("r_breaker"),
+      initialCapital: 1_000_000,
+      positionSizingMode: "FIXED_LOTS",
+      fixedLots: 1,
+      riskPctPerTrade: 2,
+      slippageTicks: 1,
+      stopLossPct: 0,
+      takeProfitPct: 0,
+      trailingAtrMult: 0,
+      barCount: 360,
+    });
+    expect(result.metrics.totalTrades).toBeGreaterThan(0);
+    expect(result.trades.some((trade) => trade.entryReason.includes("R-Breaker"))).toBe(true);
+  });
 });

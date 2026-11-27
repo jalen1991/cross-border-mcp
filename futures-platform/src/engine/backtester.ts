@@ -100,6 +100,9 @@ export function runBacktest(
   let entryCommission = 0;
   let entrySlippageCost = 0;
   let trailExtreme = 0;
+  // A protective stop or take-profit is a decision to stand aside. Do not open
+  // that same side again until the strategy signal itself leaves it.
+  let riskLatchSide: PositionSide | null = null;
 
   const slipAmount = config.slippageTicks * contract.tickSize;
 
@@ -107,9 +110,11 @@ export function runBacktest(
     barIdx: number,
     rawExitPrice: number,
     exitReason: string,
-    emitSignal: boolean
+    emitSignal: boolean,
+    riskExit = false
   ) => {
     if (!currentSide || currentLots <= 0) return;
+    if (riskExit) riskLatchSide = currentSide;
 
     const execExitPrice = roundToTick(
       currentSide === "LONG" ? rawExitPrice - slipAmount : rawExitPrice + slipAmount,
@@ -215,7 +220,38 @@ export function runBacktest(
   for (let i = 0; i < n; i++) {
     const bar = candles[i];
 
-    // 1. Check intrabar Stop-Loss / Take-Profit if holding a position from prior bar
+    // 1. Fill the prior bar's signal at this bar's open, before the bar's range exists.
+    if (i > 0 && i < n - 1) {
+      const target = desiredPosition[i - 1];
+      if (riskLatchSide === "LONG" && target !== 1) riskLatchSide = null;
+      if (riskLatchSide === "SHORT" && target !== -1) riskLatchSide = null;
+      const sigReason = reasons[i - 1] || reasons[i] || "";
+      const currentNum = currentSide === "LONG" ? 1 : currentSide === "SHORT" ? -1 : 0;
+
+      if (target !== currentNum) {
+        if (target === 0 && currentSide) {
+          closeCurrentPosition(i, bar.open, sigReason || "策略平仓信号", true);
+        } else if (target === 1) {
+          const wasShort = currentSide === "SHORT";
+          if (wasShort) {
+            closeCurrentPosition(i, bar.open, sigReason || "反手平空", false);
+          }
+          if (!currentSide && riskLatchSide !== "LONG") {
+            openNewPosition(i, "LONG", bar.open, sigReason || "策略开多", wasShort);
+          }
+        } else if (target === -1) {
+          const wasLong = currentSide === "LONG";
+          if (wasLong) {
+            closeCurrentPosition(i, bar.open, sigReason || "反手平多", false);
+          }
+          if (!currentSide && riskLatchSide !== "SHORT") {
+            openNewPosition(i, "SHORT", bar.open, sigReason || "策略开空", wasLong);
+          }
+        }
+      }
+    }
+
+    // 2. Protective stop / take-profit can only hit a position that was already open.
     if (currentSide && currentLots > 0 && i > entryIndex) {
       let stoppedOut = false;
       const protectiveStops: { price: number; reason: string }[] = [];
@@ -247,7 +283,7 @@ export function runBacktest(
         const hit =
           currentSide === "LONG" ? bar.low <= chosen.price : bar.high >= chosen.price;
         if (hit) {
-          closeCurrentPosition(i, roundToTick(chosen.price, contract.tickSize), chosen.reason, true);
+          closeCurrentPosition(i, roundToTick(chosen.price, contract.tickSize), chosen.reason, true, true);
           stoppedOut = true;
         }
       }
@@ -265,37 +301,9 @@ export function runBacktest(
             i,
             roundToTick(tpPrice, contract.tickSize),
             `触发风控止盈 (${config.takeProfitPct}%)`,
+            true,
             true
           );
-        }
-      }
-    }
-
-    // 2. Execute strategy signal discovered on prior bar [i - 1] at current bar's open (no look-ahead bias)
-    if (i > 0 && i < n - 1) {
-      const target = desiredPosition[i - 1];
-      const sigReason = reasons[i - 1] || reasons[i] || "";
-      const currentNum = currentSide === "LONG" ? 1 : currentSide === "SHORT" ? -1 : 0;
-
-      if (target !== currentNum) {
-        if (target === 0 && currentSide) {
-          closeCurrentPosition(i, bar.open, sigReason || "策略平仓信号", true);
-        } else if (target === 1) {
-          const wasShort = currentSide === "SHORT";
-          if (wasShort) {
-            closeCurrentPosition(i, bar.open, sigReason || "反手平空", false);
-          }
-          if (!currentSide) {
-            openNewPosition(i, "LONG", bar.open, sigReason || "策略开多", wasShort);
-          }
-        } else if (target === -1) {
-          const wasLong = currentSide === "LONG";
-          if (wasLong) {
-            closeCurrentPosition(i, bar.open, sigReason || "反手平多", false);
-          }
-          if (!currentSide) {
-            openNewPosition(i, "SHORT", bar.open, sigReason || "策略开空", wasLong);
-          }
         }
       }
     }

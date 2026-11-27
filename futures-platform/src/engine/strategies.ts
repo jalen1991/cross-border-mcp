@@ -15,8 +15,8 @@ export const STRATEGY_DEFINITIONS: StrategyDefinition[] = [
     name: "双均线趋势系统 (Dual EMA Crossover)",
     category: "趋势跟踪",
     description:
-      "经典CTA趋势跟踪策略：快线EMA上穿慢线EMA且价格站稳趋势过滤线时做多，下穿做空。适合螺纹钢、沪铜、原油等趋势性强的商品期货。",
-    formulaSummary: "EMA(Fast) 上穿 EMA(Slow) -> 多头开仓/反手；EMA(Fast) 下穿 EMA(Slow) -> 空头开仓/反手",
+      "趋势跟踪：快线与慢线拉开到至少 0.25 倍 ATR 才持仓，均线粘合时离场。避免在缠绕区间里反复反手。",
+    formulaSummary: "|EMA(Fast)-EMA(Slow)| ≥ 0.25×ATR 且快线在上持多、在下持空；价差收回带宽内则平仓观望",
     params: [
       {
         key: "fastPeriod",
@@ -43,8 +43,8 @@ export const STRATEGY_DEFINITIONS: StrategyDefinition[] = [
     name: "海龟唐奇安通道突破 (Turtle Donchian)",
     category: "趋势跟踪",
     description:
-      "源自理查德·丹尼斯海龟交易法则：突破过去N根K线最高价入场做多，跌破过去M根K线最低价止盈离场；反向突破N周期最低价入场做空。",
-    formulaSummary: "Close > Highest(High, N)[t-1] 做多；Close < Lowest(Low, M)[t-1] 平多 (空头对称)",
+      "海龟唐奇安突破：收盘突破过去 N 根高点才做多，跌破 M 根低点离场。离场后必须先回到通道内，才允许下一次突破，避免离场当根立刻追回。",
+    formulaSummary: "收盘突破前 N 根高点且已重新武装 -> 做多；跌破前 M 根低点离场并解除武装，回到通道内才再次允许突破",
     params: [
       {
         key: "entryPeriod",
@@ -71,8 +71,8 @@ export const STRATEGY_DEFINITIONS: StrategyDefinition[] = [
     name: "布林带均值回归 (Bollinger Mean Reversion)",
     category: "均值回归",
     description:
-      "在震荡区间行情中捕捉价格过度偏离后的回归：收盘跌破下轨超卖后收回做多，突破中轨/上轨平仓；触及上轨过热后回落做空。",
-    formulaSummary: "Close < LowerBand(N, k) 抄底做多，回归 MiddleBand 止盈；Close > UpperBand(N, k) 摸顶做空",
+      "均值回归只在区间里做收回确认：中轨走平、带宽不高于近 20 根均值时，前一根收在轨道外且这一根收回轨道内才进场，回到中轨离场。趋势里不接飞刀。",
+    formulaSummary: "中轨近 8 根斜率较平且带宽未扩张；前收在轨道外、本收回到轨道内 -> 进场，回归中轨平仓",
     params: [
       {
         key: "period",
@@ -99,8 +99,8 @@ export const STRATEGY_DEFINITIONS: StrategyDefinition[] = [
     name: "MACD 柱状动能共振 (MACD Momentum)",
     category: "动量波动",
     description:
-      "结合 DIF/DEA 金叉死叉与长期均线多空过滤：仅在长期均线上方执行金叉做多，在长期均线下方执行死叉做空，减少震荡期假信号。",
-    formulaSummary: "DIF 上穿 DEA 且 Close > SMA(Trend) 开多；DIF 下穿 DEA 平仓/反手",
+      "MACD 金叉死叉必须和长期均线的方向一致：均线向上才接受金叉做多，均线向下才接受死叉做空。逆着均线斜率的交叉只平仓、不反手。",
+    formulaSummary: "DIF 上穿 DEA 且 SMA(Trend) 抬升 -> 开多；死叉且均线回落 -> 开空；交叉与斜率相反则只平仓",
     params: [
       {
         key: "fastPeriod",
@@ -136,8 +136,8 @@ export const STRATEGY_DEFINITIONS: StrategyDefinition[] = [
     name: "R-Breaker 枢轴反转突破 (Pivot R-Breaker)",
     category: "日内突破",
     description:
-      "曾连续多年蝉联《Futures Truth》十大交易系统：利用前周期滚动高低收构建观察价、反转价与突破价六档防线，兼顾趋势突破与假突破反转。",
-    formulaSummary: "突破 Bbreak 顺势追多；触及 Ssetup 后跌破 Senter 反手做空；反之亦然",
+      "用上一交易时段的高、低、收固定六档价，本时段内突破才进场，时段结束平仓。价位在时段内不再跟着新高上移。",
+    formulaSummary: "上一时段高低收锁定 Bbreak/Sbreak；本时段收盘突破才开仓，触及观察价后跌破反转价则反手，时段末平仓",
     params: [
       {
         key: "lookback",
@@ -145,7 +145,7 @@ export const STRATEGY_DEFINITIONS: StrategyDefinition[] = [
         min: 6,
         max: 36,
         step: 2,
-        defaultValue: 16,
+        defaultValue: 12,
         description: "计算枢轴高低收的滚动周期数",
       },
       {
@@ -164,8 +164,8 @@ export const STRATEGY_DEFINITIONS: StrategyDefinition[] = [
     name: "RSI + ATR 波动率自适应突破",
     category: "动量波动",
     description:
-      "结合相对强弱指标与真实波幅ATR通道：当RSI进入强势区且价格突破均线+k倍ATR通道时顺势入场，利用波动率扩张捕捉主升/主跌浪。",
-    formulaSummary: "RSI > 55 且 Close > EMA + k*ATR 开多；RSI < 45 且 Close < EMA - k*ATR 开空",
+      "RSI 进入强势区且收盘突破 ATR 通道才顺势进场。离场要同时看到价格跌回均线并且 RSI 回到中性，避免刚突破就被一根回撤洗掉。",
+    formulaSummary: "RSI > 55 且 Close > EMA + k×ATR 开多；Close 跌回 EMA 且 RSI < 50 才平多（空头对称）",
     params: [
       {
         key: "rsiPeriod",
@@ -225,22 +225,27 @@ export function evaluateStrategySignals(
     const slowP = Math.max(fastP + 2, Math.round(params.slowPeriod ?? 35));
     const emaFast = calcEMA(closes, fastP);
     const emaSlow = calcEMA(closes, slowP);
+    const atr = calcATR(candles, 14);
+    const gapAtr = 0.25;
     indicators[`EMA(${fastP})`] = emaFast;
     indicators[`EMA(${slowP})`] = emaSlow;
 
     let pos = 0;
     for (let i = 1; i < n; i++) {
-      const fPrev = emaFast[i - 1];
-      const sPrev = emaSlow[i - 1];
       const fCurr = emaFast[i];
       const sCurr = emaSlow[i];
-      if (fPrev !== null && sPrev !== null && fCurr !== null && sCurr !== null) {
-        if (fPrev <= sPrev && fCurr > sCurr) {
+      const a = atr[i];
+      if (fCurr !== null && sCurr !== null && a !== null && a > 0) {
+        const gap = Math.abs(fCurr - sCurr);
+        if (fCurr > sCurr && gap >= a * gapAtr) {
+          if (pos !== 1) reasons[i] = `EMA(${fastP}) 高于 EMA(${slowP}) 且价差达到 ${gapAtr}×ATR，持多`;
           pos = 1;
-          reasons[i] = `EMA(${fastP}) 上穿 EMA(${slowP}) 金叉做多`;
-        } else if (fPrev >= sPrev && fCurr < sCurr) {
+        } else if (fCurr < sCurr && gap >= a * gapAtr) {
+          if (pos !== -1) reasons[i] = `EMA(${fastP}) 低于 EMA(${slowP}) 且价差达到 ${gapAtr}×ATR，持空`;
           pos = -1;
-          reasons[i] = `EMA(${fastP}) 下穿 EMA(${slowP}) 死叉做空`;
+        } else if (pos !== 0) {
+          pos = 0;
+          reasons[i] = `均线价差小于 ${gapAtr}×ATR，粘合离场`;
         }
       }
       desiredPosition[i] = pos;
@@ -256,6 +261,8 @@ export function evaluateStrategySignals(
     indicators[`下轨(${entryP})`] = entryLow;
 
     let pos = 0;
+    let armedLong = true;
+    let armedShort = true;
     for (let i = 1; i < n; i++) {
       const eh = entryHigh[i];
       const el = entryLow[i];
@@ -263,20 +270,29 @@ export function evaluateStrategySignals(
       const xl = exitLow[i];
       const c = closes[i];
 
-      if (pos === 1 && xl !== null && c < xl) {
-        pos = 0;
-        reasons[i] = `跌破${exitP}周期保护低点止盈平多`;
-      } else if (pos === -1 && xh !== null && c > xh) {
-        pos = 0;
-        reasons[i] = `突破${exitP}周期保护高点止盈平空`;
+      if (eh !== null && el !== null && c < eh && c > el) {
+        armedLong = true;
+        armedShort = true;
       }
 
-      if (pos <= 0 && eh !== null && c > eh) {
+      if (pos === 1 && xl !== null && c < xl) {
+        pos = 0;
+        armedLong = false;
+        reasons[i] = `跌破${exitP}周期保护低点离场，等待重新回到通道`;
+      } else if (pos === -1 && xh !== null && c > xh) {
+        pos = 0;
+        armedShort = false;
+        reasons[i] = `突破${exitP}周期保护高点离场，等待重新回到通道`;
+      }
+
+      if (pos === 0 && eh !== null && c > eh && armedLong) {
         pos = 1;
-        reasons[i] = `突破${entryP}周期唐奇安上轨追多`;
-      } else if (pos >= 0 && el !== null && c < el) {
+        armedLong = false;
+        reasons[i] = `收盘突破${entryP}周期唐奇安上轨追多`;
+      } else if (pos === 0 && el !== null && c < el && armedShort) {
         pos = -1;
-        reasons[i] = `跌破${entryP}周期唐奇安下轨追空`;
+        armedShort = false;
+        reasons[i] = `收盘跌破${entryP}周期唐奇安下轨追空`;
       }
 
       desiredPosition[i] = pos;
@@ -308,13 +324,33 @@ export function evaluateStrategySignals(
         reasons[i] = "价格回归布林中轨平空止盈";
       }
 
-      if (pos === 0) {
-        if (c < l) {
+      const priorMiddle = i >= 8 ? middle[i - 8] : null;
+      const trending =
+        priorMiddle !== null && priorMiddle !== 0 && Math.abs(m - priorMiddle) / priorMiddle > 0.004;
+      let widthSum = 0;
+      let widthCount = 0;
+      for (let k = Math.max(0, i - 20); k < i; k++) {
+        const mk = middle[k];
+        const uk = upper[k];
+        const lk = lower[k];
+        if (mk !== null && uk !== null && lk !== null && mk !== 0) {
+          widthSum += (uk - lk) / mk;
+          widthCount += 1;
+        }
+      }
+      const widthNow = m !== 0 ? (u - l) / m : 0;
+      const compressed = widthCount > 0 && widthNow <= widthSum / widthCount;
+
+      if (pos === 0 && !trending && compressed) {
+        const prevClose = closes[i - 1];
+        const prevLower = lower[i - 1];
+        const prevUpper = upper[i - 1];
+        if (prevLower !== null && prevClose < prevLower && c > l) {
           pos = 1;
-          reasons[i] = `跌破布林下轨(${stdDev}σ)超卖均值回归做多`;
-        } else if (c > u) {
+          reasons[i] = `区间内跌破布林下轨(${stdDev}σ)后收回，均值回归做多`;
+        } else if (prevUpper !== null && prevClose > prevUpper && c < u) {
           pos = -1;
-          reasons[i] = `突破布林上轨(${stdDev}σ)超买均值回归做空`;
+          reasons[i] = `区间内突破布林上轨(${stdDev}σ)后回落，均值回归做空`;
         }
       }
 
@@ -342,30 +378,33 @@ export function evaluateStrategySignals(
 
       const crossUp = mPrev <= sPrev && mCurr > sCurr;
       const crossDown = mPrev >= sPrev && mCurr < sCurr;
+      const priorTrend = i >= 3 ? trendMa[i - 3] : null;
+      const trendUp = tMa !== null && priorTrend !== null && tMa > priorTrend;
+      const trendDown = tMa !== null && priorTrend !== null && tMa < priorTrend;
 
       if (pos === 1 && crossDown) {
-        if (tMa !== null && closes[i] < tMa) {
+        if (trendDown && closes[i] < (tMa as number)) {
           pos = -1;
-          reasons[i] = "MACD死叉且位于趋势均线下方，反手做空";
+          reasons[i] = "MACD死叉且趋势均线回落，反手做空";
         } else {
           pos = 0;
-          reasons[i] = "MACD死叉平多观望";
+          reasons[i] = "MACD死叉但均线未转空，平多观望";
         }
       } else if (pos === -1 && crossUp) {
-        if (tMa !== null && closes[i] > tMa) {
+        if (trendUp && closes[i] > (tMa as number)) {
           pos = 1;
-          reasons[i] = "MACD金叉且位于趋势均线上方，反手做多";
+          reasons[i] = "MACD金叉且趋势均线抬升，反手做多";
         } else {
           pos = 0;
-          reasons[i] = "MACD金叉平空观望";
+          reasons[i] = "MACD金叉但均线未转多，平空观望";
         }
       } else if (pos === 0) {
-        if (crossUp && (tMa === null || closes[i] >= tMa)) {
+        if (crossUp && trendUp && closes[i] >= (tMa as number)) {
           pos = 1;
-          reasons[i] = "MACD金叉共振开多";
-        } else if (crossDown && (tMa === null || closes[i] <= tMa)) {
+          reasons[i] = "MACD金叉且趋势均线抬升，共振开多";
+        } else if (crossDown && trendDown && closes[i] <= (tMa as number)) {
           pos = -1;
-          reasons[i] = "MACD死叉共振开空";
+          reasons[i] = "MACD死叉且趋势均线回落，共振开空";
         }
       }
 
@@ -380,54 +419,89 @@ export function evaluateStrategySignals(
 
     const bBreakArr: (number | null)[] = new Array(n).fill(null);
     const sBreakArr: (number | null)[] = new Array(n).fill(null);
+    const breakK = Math.min(0.5, breakFactor * 0.7);
 
     let pos = 0;
-    for (let i = lookback; i < n; i++) {
-      let highPrev = -Infinity;
-      let lowPrev = Infinity;
-      for (let j = i - lookback; j < i; j++) {
-        if (candles[j].high > highPrev) highPrev = candles[j].high;
-        if (candles[j].low < lowPrev) lowPrev = candles[j].low;
+    let levelSession = -1;
+    let levels: {
+      bBreak: number;
+      sBreak: number;
+      sSetup: number;
+      bSetup: number;
+      sEnter: number;
+      bEnter: number;
+    } | null = null;
+
+    for (let i = 0; i < n; i++) {
+      const sessionIndex = Math.floor(i / lookback);
+      if (sessionIndex !== levelSession) {
+        levelSession = sessionIndex;
+        const prevStart = (sessionIndex - 1) * lookback;
+        const prevEnd = sessionIndex * lookback - 1;
+        if (prevStart >= 0) {
+          let highPrev = -Infinity;
+          let lowPrev = Infinity;
+          for (let j = prevStart; j <= prevEnd; j++) {
+            if (candles[j].high > highPrev) highPrev = candles[j].high;
+            if (candles[j].low < lowPrev) lowPrev = candles[j].low;
+          }
+          const closePrev = candles[prevEnd].close;
+          const sSetup = highPrev + breakFactor * (closePrev - lowPrev);
+          const bSetup = lowPrev - breakFactor * (highPrev - closePrev);
+          const sEnter = (1.07 / 2) * (highPrev + lowPrev) - 0.07 * lowPrev;
+          const bEnter = (1.07 / 2) * (highPrev + lowPrev) - 0.07 * highPrev;
+          levels = {
+            sSetup,
+            bSetup,
+            sEnter,
+            bEnter,
+            bBreak: sSetup + breakK * (sSetup - bSetup),
+            sBreak: bSetup - breakK * (sSetup - bSetup),
+          };
+        } else {
+          levels = null;
+        }
       }
-      const closePrev = candles[i - 1].close;
 
-      const sSetup = highPrev + breakFactor * (closePrev - lowPrev);
-      const bSetup = lowPrev - breakFactor * (highPrev - closePrev);
-      const sEnter = ((1 + 0.07) / 2) * (highPrev + lowPrev) - 0.07 * lowPrev;
-      const bEnter = ((1 + 0.07) / 2) * (highPrev + lowPrev) - 0.07 * highPrev;
-      const bBreak = sSetup + breakFactor * (sSetup - bSetup);
-      const sBreak = bSetup - breakFactor * (sSetup - bSetup);
+      if (!levels) {
+        desiredPosition[i] = 0;
+        continue;
+      }
 
-      bBreakArr[i] = bBreak;
-      sBreakArr[i] = sBreak;
+      bBreakArr[i] = levels.bBreak;
+      sBreakArr[i] = levels.sBreak;
 
+      const isSessionClose = i % lookback === lookback - 1;
       const c = candles[i].close;
       const h = candles[i].high;
       const l = candles[i].low;
 
-      if (pos === 0) {
-        if (c > bBreak) {
+      if (isSessionClose) {
+        if (pos !== 0) reasons[i] = "R-Breaker 时段结束，下一根开盘平仓";
+        pos = 0;
+      } else if (pos === 0) {
+        if (c > levels.bBreak) {
           pos = 1;
-          reasons[i] = "价格向上突破 R-Breaker 多头突破线追多";
-        } else if (c < sBreak) {
+          reasons[i] = "收盘突破上一时段锁定的 R-Breaker 多头突破线";
+        } else if (c < levels.sBreak) {
           pos = -1;
-          reasons[i] = "价格向下跌破 R-Breaker 空头突破线追空";
+          reasons[i] = "收盘跌破上一时段锁定的 R-Breaker 空头突破线";
         }
       } else if (pos === 1) {
-        if (h > sSetup && c < sEnter) {
+        if (h > levels.sSetup && c < levels.sEnter) {
           pos = -1;
           reasons[i] = "触及观察上轨后跌破反转线，R-Breaker 多翻空";
-        } else if (c < sBreak) {
+        } else if (c < levels.sBreak) {
           pos = -1;
-          reasons[i] = "跌破空头突破线止损反手";
+          reasons[i] = "跌破空头突破线，R-Breaker 止损反手";
         }
       } else if (pos === -1) {
-        if (l < bSetup && c > bEnter) {
+        if (l < levels.bSetup && c > levels.bEnter) {
           pos = 1;
           reasons[i] = "触及观察下轨后收复反转线，R-Breaker 空翻多";
-        } else if (c > bBreak) {
+        } else if (c > levels.bBreak) {
           pos = 1;
-          reasons[i] = "突破多头突破线止损反手";
+          reasons[i] = "突破多头突破线，R-Breaker 止损反手";
         }
       }
 
@@ -467,12 +541,12 @@ export function evaluateStrategySignals(
     const c = closes[i];
     if (r === null || u === null || l === null || m === null) continue;
 
-    if (pos === 1 && (c < m || r < 45)) {
+    if (pos === 1 && c < m && r < 50) {
       pos = 0;
-      reasons[i] = "跌破EMA中轴或RSI动量衰减平多";
-    } else if (pos === -1 && (c > m || r > 55)) {
+      reasons[i] = "跌回EMA中轴且RSI回到50以下，动量衰竭平多";
+    } else if (pos === -1 && c > m && r > 50) {
       pos = 0;
-      reasons[i] = "收复EMA中轴或RSI动量反弹平空";
+      reasons[i] = "收复EMA中轴且RSI回到50以上，动量衰竭平空";
     }
 
     if (pos === 0) {

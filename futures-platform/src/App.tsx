@@ -62,7 +62,7 @@ export const App: React.FC = () => {
   const [slippageTicks, setSlippageTicks] = useState<number>(1);
   const [stopLossPct, setStopLossPct] = useState<number>(2.5);
   const [takeProfitPct, setTakeProfitPct] = useState<number>(6.0);
-  const [trailingAtrMult, setTrailingAtrMult] = useState<number>(1.5);
+  const [trailingAtrMult, setTrailingAtrMult] = useState<number>(3);
   const [barCount, setBarCount] = useState<number>(360);
 
   const handleSelectStrategy = (nextId: StrategyId) => {
