@@ -5,36 +5,55 @@ import { formatCurrency, formatPct } from "../utils/format";
 interface EquityDrawdownChartProps {
   equityCurve: EquityPoint[];
   initialCapital: number;
+  splitIndex?: number;
+  showBenchmark?: boolean;
+  title?: string;
 }
 
 export const EquityDrawdownChart: React.FC<EquityDrawdownChartProps> = ({
   equityCurve,
   initialCapital,
+  splitIndex,
+  showBenchmark = false,
+  title = "账户资金净值与动态回撤曲线",
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const width = 960;
-  const height = 300;
+  const height = 304;
   const padLeft = 14;
-  const padRight = 76;
-  const padTop = 16;
+  const padRight = 78;
+  const padTop = 18;
   const eqHeight = 165;
-  const ddTop = padTop + eqHeight + 22;
+  const ddTop = padTop + eqHeight + 24;
   const ddHeight = 68;
   const plotWidth = width - padLeft - padRight;
+
+  const benchmarkEquities = useMemo(() => {
+    if (!showBenchmark || equityCurve.length === 0) return null;
+    const firstPrice = equityCurve[0].price;
+    if (!firstPrice || firstPrice <= 0) return null;
+    return equityCurve.map((pt) => initialCapital * (pt.price / firstPrice));
+  }, [equityCurve, initialCapital, showBenchmark]);
 
   const { minEq, maxEq, minDd } = useMemo(() => {
     let minE = initialCapital;
     let maxE = initialCapital;
     let minD = -1;
-    for (const pt of equityCurve) {
+    for (let i = 0; i < equityCurve.length; i++) {
+      const pt = equityCurve[i];
       if (pt.equity < minE) minE = pt.equity;
       if (pt.equity > maxE) maxE = pt.equity;
       if (pt.drawdownPct < minD) minD = pt.drawdownPct;
+      if (benchmarkEquities) {
+        const b = benchmarkEquities[i];
+        if (b < minE) minE = b;
+        if (b > maxE) maxE = b;
+      }
     }
     const pad = Math.max((maxE - minE) * 0.08, initialCapital * 0.01);
     return { minEq: minE - pad, maxEq: maxE + pad, minDd: Math.min(minD * 1.15, -2) };
-  }, [equityCurve, initialCapital]);
+  }, [equityCurve, initialCapital, benchmarkEquities]);
 
   const xFor = (i: number) =>
     padLeft +
@@ -49,6 +68,13 @@ export const EquityDrawdownChart: React.FC<EquityDrawdownChartProps> = ({
       .map((pt, i) => `${i === 0 ? "M" : "L"}${xFor(i).toFixed(1)},${yForEq(pt.equity).toFixed(1)}`)
       .join(" ");
   }, [equityCurve, minEq, maxEq]);
+
+  const benchmarkPath = useMemo(() => {
+    if (!benchmarkEquities) return "";
+    return benchmarkEquities
+      .map((val, i) => `${i === 0 ? "M" : "L"}${xFor(i).toFixed(1)},${yForEq(val).toFixed(1)}`)
+      .join(" ");
+  }, [benchmarkEquities, minEq, maxEq]);
 
   const eqArea = useMemo(() => {
     if (equityCurve.length < 2) return "";
@@ -70,13 +96,33 @@ export const EquityDrawdownChart: React.FC<EquityDrawdownChartProps> = ({
   const activeIdx =
     hoverIdx !== null && hoverIdx < equityCurve.length ? hoverIdx : equityCurve.length - 1;
   const activePt = equityCurve[activeIdx];
+  const activeBenchmarkPct =
+    benchmarkEquities && activeIdx >= 0 && benchmarkEquities[activeIdx] !== undefined
+      ? ((benchmarkEquities[activeIdx] - initialCapital) / initialCapital) * 100
+      : null;
+
+  const hasValidSplit =
+    splitIndex !== undefined && splitIndex > 0 && splitIndex < equityCurve.length - 1;
+  const splitX = hasValidSplit ? xFor(splitIndex) : null;
 
   return (
     <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2">
-          <span className="font-semibold text-slate-100 text-sm">账户资金净值与动态回撤曲线</span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="font-semibold text-slate-100 text-sm">{title}</span>
           <span className="text-slate-400">基准初始资金 {formatCurrency(initialCapital)}</span>
+          {showBenchmark && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
+              <span className="w-3 h-0.5 bg-slate-400 inline-block border-t border-dashed border-slate-300" />
+              标的买入持有
+            </span>
+          )}
+          {hasValidSplit && (
+            <span className="inline-flex items-center gap-1 text-[11px] text-cyan-300">
+              <span className="w-2 h-2 rounded-sm bg-cyan-500/25 border border-cyan-400/60 inline-block" />
+              样本外 30%
+            </span>
+          )}
         </div>
         {activePt && (
           <div className="flex flex-wrap items-center gap-4 font-mono">
@@ -87,6 +133,14 @@ export const EquityDrawdownChart: React.FC<EquityDrawdownChartProps> = ({
                 {formatCurrency(activePt.equity)}
               </b>
             </span>
+            {activeBenchmarkPct !== null && (
+              <span>
+                标的基准:{" "}
+                <b className={activeBenchmarkPct >= 0 ? "text-slate-200" : "text-slate-400"}>
+                  {formatPct(activeBenchmarkPct, 2)}
+                </b>
+              </span>
+            )}
             <span>
               回撤: <b className="text-amber-400">{formatPct(activePt.drawdownPct, 2)}</b>
             </span>
@@ -119,6 +173,39 @@ export const EquityDrawdownChart: React.FC<EquityDrawdownChartProps> = ({
           </linearGradient>
         </defs>
 
+        {/* Out-of-Sample Shaded Backdrop */}
+        {splitX !== null && (
+          <g>
+            <rect
+              x={splitX}
+              y={padTop}
+              width={Math.max(0, width - padRight - splitX)}
+              height={ddTop + ddHeight - padTop}
+              fill="#06b6d4"
+              fillOpacity={0.055}
+            />
+            <line
+              x1={splitX}
+              y1={padTop}
+              x2={splitX}
+              y2={ddTop + ddHeight}
+              stroke="#22d3ee"
+              strokeOpacity={0.65}
+              strokeDasharray="4 3"
+              strokeWidth={1.1}
+            />
+            <text
+              x={splitX + 6}
+              y={padTop + 11}
+              fill="#67e8f9"
+              fontSize="9.5"
+              fontWeight="600"
+            >
+              样本外 (OOS)
+            </text>
+          </g>
+        )}
+
         {/* Initial Capital Baseline */}
         <line
           x1={padLeft}
@@ -147,6 +234,18 @@ export const EquityDrawdownChart: React.FC<EquityDrawdownChartProps> = ({
             </g>
           );
         })}
+
+        {/* Buy & Hold Benchmark Curve */}
+        {benchmarkPath && (
+          <path
+            d={benchmarkPath}
+            fill="none"
+            stroke="#94a3b8"
+            strokeWidth={1.3}
+            strokeDasharray="4 3"
+            strokeOpacity={0.75}
+          />
+        )}
 
         {/* Equity Area & Line */}
         {eqArea && <path d={eqArea} fill="url(#eqGrad)" />}

@@ -7,11 +7,15 @@ import {
   compareStrategies,
   runBacktest,
   runParameterOptimization,
+  runRobustnessStressTest,
   SAMPLE_HOLDOUT_RATIO,
 } from "../engine/backtester";
 import { calcATR, calcBollingerBands, calcEMA, calcRSI, calcSMA } from "../engine/indicators";
+import { runPortfolioBacktest } from "../engine/portfolio";
 import {
   computeAccountSummary,
+  computeStopTakePrices,
+  evaluateTickRiskEvents,
   markPositionsToMarket,
   validateNewOrder,
 } from "../engine/riskSimulator";
@@ -316,5 +320,185 @@ describe("Futures Quantitative Engine & Backtester", () => {
     });
     expect(result.metrics.totalTrades).toBeGreaterThan(0);
     expect(result.trades.some((trade) => trade.entryReason.includes("R-Breaker"))).toBe(true);
+  });
+
+  it("runs multi-contract CTA portfolio backtests with risk-parity weights and symmetric correlations", () => {
+    const baseCfg: BacktestConfig = {
+      symbol: "RB2610",
+      timeframe: "1h",
+      strategyId: "dual_ma",
+      params: getDefaultParams("dual_ma"),
+      initialCapital: 1_000_000,
+      positionSizingMode: "RISK_PCT",
+      fixedLots: 5,
+      riskPctPerTrade: 2,
+      slippageTicks: 1,
+      stopLossPct: 2.5,
+      takeProfitPct: 6,
+      trailingAtrMult: 3,
+      barCount: 240,
+    };
+
+    const symbols = ["RB2610", "AU2612", "IF2612", "SC2611"];
+    const rp = runPortfolioBacktest(baseCfg, symbols, "RISK_PARITY");
+    const eq = runPortfolioBacktest(baseCfg, symbols, "EQUAL_WEIGHT");
+
+    expect(rp.legs).toHaveLength(4);
+    expect(rp.equityCurve).toHaveLength(240);
+    const weightSum = rp.legs.reduce((s, l) => s + l.weight, 0);
+    expect(weightSum).toBeCloseTo(1, 6);
+
+    // Lower-volatility gold (AU2612) must receive a larger risk-parity allocation than crude oil (SC2611)
+    const auWeight = rp.legs.find((l) => l.symbol === "AU2612")!.weight;
+    const scWeight = rp.legs.find((l) => l.symbol === "SC2611")!.weight;
+    expect(auWeight).toBeGreaterThan(scWeight);
+
+    for (const leg of eq.legs) {
+      expect(leg.weight).toBeCloseTo(0.25, 6);
+    }
+
+    // Correlation matrix invariants: 1 on diagonal, symmetric, bounded [-1, 1]
+    expect(rp.correlationMatrix).toHaveLength(4);
+    for (let i = 0; i < 4; i++) {
+      expect(rp.correlationMatrix[i][i]).toBe(1);
+      for (let j = 0; j < 4; j++) {
+        const c = rp.correlationMatrix[i][j];
+        expect(c).toBeGreaterThanOrEqual(-1);
+        expect(c).toBeLessThanOrEqual(1);
+        expect(c).toBe(rp.correlationMatrix[j][i]);
+      }
+    }
+    expect(rp.metrics.diversificationReductionPct).toBeGreaterThanOrEqual(0);
+  });
+
+  it("evaluates multi-seed robustness stress test and slippage sensitivity curve", () => {
+    const cfg: BacktestConfig = {
+      symbol: "RB2610",
+      timeframe: "1h",
+      strategyId: "turtle_donchian",
+      params: getDefaultParams("turtle_donchian"),
+      initialCapital: 1_000_000,
+      positionSizingMode: "RISK_PCT",
+      fixedLots: 5,
+      riskPctPerTrade: 2,
+      slippageTicks: 1,
+      stopLossPct: 2.5,
+      takeProfitPct: 6,
+      trailingAtrMult: 3,
+      barCount: 240,
+    };
+
+    const stress = runRobustnessStressTest(cfg, 6);
+    expect(stress.paths).toHaveLength(6);
+    expect(stress.positiveOosCount).toBeGreaterThanOrEqual(0);
+    expect(stress.positiveOosCount).toBeLessThanOrEqual(6);
+    expect(stress.worstMaxDrawdownPct).toBeGreaterThanOrEqual(0);
+    expect(stress.slippageCurve).toHaveLength(5);
+    expect(stress.slippageCurve[0].totalSlippageCost).toBe(0);
+    expect(stress.slippageCurve[4].totalSlippageCost).toBeGreaterThanOrEqual(
+      stress.slippageCurve[1].totalSlippageCost
+    );
+  });
+
+  it("triggers intraday stop-loss, take-profit, and auto force-close on live ticks", () => {
+    const rb = getContractBySymbol("RB2610");
+    const sc = getContractBySymbol("SC2611");
+    const slTpLong = computeStopTakePrices("RB2610", "LONG", 3500, 2, 4);
+    expect(slTpLong.stopLossPrice).toBe(3430);
+    expect(slTpLong.takeProfitPrice).toBe(3640);
+
+    const rules: RiskRuleConfig = {
+      maxMarginUtilizationPct: 70,
+      maxDailyLossPct: 5,
+      maxSingleOrderLots: 25,
+      autoForceCloseMarginPct: 90,
+      circuitBreakerActive: true,
+    };
+
+    // 1. Stop-loss on LONG & take-profit on SHORT trigger simultaneously
+    const res1 = evaluateTickRiskEvents(
+      1_000_000,
+      1_000_000,
+      0,
+      [
+        {
+          id: "P-SL",
+          symbol: "RB2610",
+          name: rb.name,
+          side: "LONG",
+          lots: 2,
+          avgEntryPrice: 3500,
+          lastPrice: 3500,
+          multiplier: rb.multiplier,
+          marginUsed: 0,
+          unrealizedPnl: 0,
+          returnOnMarginPct: 0,
+          stopLossPrice: 3430,
+          takeProfitPrice: 3640,
+          strategyTag: "test",
+          openedAt: "09:30:00",
+        },
+        {
+          id: "P-TP",
+          symbol: "SC2611",
+          name: sc.name,
+          side: "SHORT",
+          lots: 1,
+          avgEntryPrice: 550,
+          lastPrice: 550,
+          multiplier: sc.multiplier,
+          marginUsed: 0,
+          unrealizedPnl: 0,
+          returnOnMarginPct: 0,
+          stopLossPrice: 565,
+          takeProfitPrice: 530,
+          strategyTag: "test",
+          openedAt: "09:30:00",
+        },
+      ],
+      { RB2610: 3420, SC2611: 525 },
+      rules,
+      9001,
+      "10:00:00"
+    );
+
+    expect(res1.positions).toHaveLength(0);
+    expect(res1.closedOrders).toHaveLength(2);
+    expect(res1.closedOrders.some((o) => o.source.includes("自动止损"))).toBe(true);
+    expect(res1.closedOrders.some((o) => o.source.includes("自动止盈"))).toBe(true);
+
+    // 2. Margin utilization breach triggers automatic forced liquidation
+    const res2 = evaluateTickRiskEvents(
+      100_000,
+      100_000,
+      0,
+      [
+        {
+          id: "P-LIQ",
+          symbol: "SC2611",
+          name: sc.name,
+          side: "LONG",
+          lots: 2,
+          avgEntryPrice: 550,
+          lastPrice: 550,
+          multiplier: sc.multiplier,
+          marginUsed: 0,
+          unrealizedPnl: 0,
+          returnOnMarginPct: 0,
+          stopLossPrice: null,
+          takeProfitPrice: null,
+          strategyTag: "test",
+          openedAt: "09:30:00",
+        },
+      ],
+      { SC2611: 545 },
+      rules,
+      9100,
+      "10:05:00"
+    );
+
+    expect(res2.positions).toHaveLength(0);
+    expect(res2.closedOrders).toHaveLength(1);
+    expect(res2.closedOrders[0].source).toContain("强平风控");
   });
 });

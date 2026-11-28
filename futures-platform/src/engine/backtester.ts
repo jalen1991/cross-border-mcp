@@ -10,8 +10,11 @@ import {
   OptimizationCell,
   OptimizationGridResult,
   PositionSide,
+  RobustnessStressResult,
   SampleWindowMetrics,
+  SeedPathMetrics,
   SignalEvent,
+  SlippageSensitivityPoint,
   StrategyScore,
   TradeRecord,
 } from "../types/futures";
@@ -675,4 +678,62 @@ export function compareStrategies(baseConfig: BacktestConfig): StrategyScore[] {
     if (aTraded !== bTraded) return bTraded - aTraded;
     return b.outOfSampleSharpe - a.outOfSampleSharpe;
   });
+}
+
+function medianOf(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+export function runRobustnessStressTest(
+  baseConfig: BacktestConfig,
+  seedCount = 12
+): RobustnessStressResult {
+  const contract = getContractBySymbol(baseConfig.symbol);
+  const count = Math.max(3, Math.round(seedCount));
+  const paths: SeedPathMetrics[] = [];
+
+  for (let seed = 0; seed < count; seed++) {
+    const candles = generateMarketCandles(contract, baseConfig.timeframe, baseConfig.barCount, seed);
+    const res = runBacktest(baseConfig, candles);
+    paths.push({
+      seedOffset: seed,
+      fullReturnPct: res.metrics.totalReturnPct,
+      outOfSampleReturnPct: res.outOfSample.totalReturnPct,
+      outOfSampleSharpe: res.outOfSample.sharpeRatio,
+      maxDrawdownPct: res.metrics.maxDrawdownPct,
+      outOfSampleTrades: res.outOfSample.totalTrades,
+    });
+  }
+
+  const positiveOosCount = paths.filter((p) => p.outOfSampleReturnPct > 0).length;
+  const medianOosReturnPct = medianOf(paths.map((p) => p.outOfSampleReturnPct));
+  const medianOosSharpe = medianOf(paths.map((p) => p.outOfSampleSharpe));
+  const medianFullReturnPct = medianOf(paths.map((p) => p.fullReturnPct));
+  const worstMaxDrawdownPct = paths.reduce((maxDd, p) => Math.max(maxDd, p.maxDrawdownPct), 0);
+
+  const baseCandles = generateMarketCandles(contract, baseConfig.timeframe, baseConfig.barCount, 0);
+  const slippageCurve: SlippageSensitivityPoint[] = [0, 1, 2, 3, 4].map((ticks) => {
+    const res = runBacktest({ ...baseConfig, slippageTicks: ticks }, baseCandles);
+    return {
+      slippageTicks: ticks,
+      totalReturnPct: res.metrics.totalReturnPct,
+      outOfSampleReturnPct: res.outOfSample.totalReturnPct,
+      sharpeRatio: res.metrics.sharpeRatio,
+      outOfSampleSharpe: res.outOfSample.sharpeRatio,
+      totalSlippageCost: res.metrics.totalSlippage,
+    };
+  });
+
+  return {
+    paths,
+    positiveOosCount,
+    medianOosReturnPct,
+    medianOosSharpe,
+    medianFullReturnPct,
+    worstMaxDrawdownPct,
+    slippageCurve,
+  };
 }

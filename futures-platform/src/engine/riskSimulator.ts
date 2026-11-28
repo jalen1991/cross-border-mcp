@@ -1,4 +1,4 @@
-import { getContractBySymbol } from "../data/contracts";
+import { getContractBySymbol, roundToTick } from "../data/contracts";
 import { LiveOrder, LivePosition, PositionSide, RiskRuleConfig } from "../types/futures";
 import { calcCommission, calcRequiredMargin } from "./backtester";
 
@@ -138,6 +138,161 @@ export function validateNewOrder(
   }
 
   return { allowed: true };
+}
+
+export function computeStopTakePrices(
+  symbol: string,
+  side: PositionSide,
+  entryPrice: number,
+  stopLossPct: number,
+  takeProfitPct: number
+): { stopLossPrice: number | null; takeProfitPrice: number | null } {
+  const contract = getContractBySymbol(symbol);
+  const stopLossPrice =
+    stopLossPct > 0
+      ? roundToTick(
+          side === "LONG"
+            ? entryPrice * (1 - stopLossPct / 100)
+            : entryPrice * (1 + stopLossPct / 100),
+          contract.tickSize
+        )
+      : null;
+  const takeProfitPrice =
+    takeProfitPct > 0
+      ? roundToTick(
+          side === "LONG"
+            ? entryPrice * (1 + takeProfitPct / 100)
+            : entryPrice * (1 - takeProfitPct / 100),
+          contract.tickSize
+        )
+      : null;
+  return { stopLossPrice, takeProfitPrice };
+}
+
+export interface TickRiskResolution {
+  positions: LivePosition[];
+  closedOrders: LiveOrder[];
+  netRealizedDelta: number;
+  alerts: string[];
+}
+
+/**
+ * Evaluates mark-to-market positions on each live tick:
+ * 1) Automatically closes positions hitting stopLossPrice or takeProfitPrice.
+ * 2) If margin utilization still breaches autoForceCloseMarginPct, force-closes
+ *    the largest-margin position(s) until risk drops below threshold.
+ */
+export function evaluateTickRiskEvents(
+  initialBalance: number,
+  cashBalance: number,
+  realizedPnl: number,
+  rawPositions: LivePosition[],
+  quotes: Record<string, number>,
+  riskRules: RiskRuleConfig,
+  nextOrderSeq: number,
+  timeStr: string
+): TickRiskResolution {
+  const marked = markPositionsToMarket(rawPositions, quotes);
+  const remaining: LivePosition[] = [];
+  const closedOrders: LiveOrder[] = [];
+  const alerts: string[] = [];
+  let cash = cashBalance;
+  let realizedDelta = 0;
+  let seq = nextOrderSeq;
+
+  const closeLeg = (pos: LivePosition, exitPrice: number, source: string, note: string) => {
+    const contract = getContractBySymbol(pos.symbol);
+    const comm = calcCommission(contract, exitPrice, pos.lots);
+    const gross =
+      (pos.side === "LONG" ? exitPrice - pos.avgEntryPrice : pos.avgEntryPrice - exitPrice) *
+      contract.multiplier *
+      pos.lots;
+    const net = gross - comm;
+    cash += net;
+    realizedDelta += net;
+    closedOrders.push({
+      id: `ORD-${seq++}`,
+      time: timeStr,
+      symbol: pos.symbol,
+      side: pos.side === "LONG" ? "SHORT" : "LONG",
+      offset: "CLOSE",
+      lots: pos.lots,
+      price: exitPrice,
+      status: "FILLED",
+      source,
+      commission: comm,
+      realizedPnl: net,
+      note,
+    });
+    alerts.push(note);
+  };
+
+  // Pass 1: Stop-Loss / Take-Profit automatic execution
+  for (const pos of marked) {
+    const hitSl =
+      pos.stopLossPrice !== null &&
+      ((pos.side === "LONG" && pos.lastPrice <= pos.stopLossPrice) ||
+        (pos.side === "SHORT" && pos.lastPrice >= pos.stopLossPrice));
+    const hitTp =
+      pos.takeProfitPrice !== null &&
+      ((pos.side === "LONG" && pos.lastPrice >= pos.takeProfitPrice) ||
+        (pos.side === "SHORT" && pos.lastPrice <= pos.takeProfitPrice));
+
+    if (hitSl) {
+      closeLeg(
+        pos,
+        pos.lastPrice,
+        "盘中风控自动止损",
+        `${pos.symbol} 触及止损价 ${pos.stopLossPrice}，自动平仓 ${pos.lots} 手`
+      );
+    } else if (hitTp) {
+      closeLeg(
+        pos,
+        pos.lastPrice,
+        "盘中风控自动止盈",
+        `${pos.symbol} 触及止盈价 ${pos.takeProfitPrice}，自动平仓 ${pos.lots} 手`
+      );
+    } else {
+      remaining.push(pos);
+    }
+  }
+
+  // Pass 2: Margin utilization forced liquidation guard
+  let active = remaining;
+  while (active.length > 0) {
+    const summary = computeAccountSummary(
+      initialBalance,
+      cash,
+      realizedPnl + realizedDelta,
+      active,
+      riskRules
+    );
+    if (summary.marginUtilizationPct < riskRules.autoForceCloseMarginPct) {
+      break;
+    }
+    // Liquidate the position consuming the most margin first
+    let worstIdx = 0;
+    for (let i = 1; i < active.length; i++) {
+      if (active[i].marginUsed > active[worstIdx].marginUsed) {
+        worstIdx = i;
+      }
+    }
+    const victim = active[worstIdx];
+    closeLeg(
+      victim,
+      victim.lastPrice,
+      "强平风控引擎",
+      `风险度 ${summary.marginUtilizationPct.toFixed(1)}% 触发强平线 (${riskRules.autoForceCloseMarginPct}%)，强平 ${victim.symbol} ${victim.lots} 手`
+    );
+    active = active.filter((_, i) => i !== worstIdx);
+  }
+
+  return {
+    positions: active,
+    closedOrders,
+    netRealizedDelta: realizedDelta,
+    alerts,
+  };
 }
 
 export function createInitialSeedPositions(quotes: Record<string, number>): {

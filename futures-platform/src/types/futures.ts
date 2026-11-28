@@ -252,3 +252,81 @@ export interface RiskRuleConfig {
   autoForceCloseMarginPct: number; // 强平线 (如 95%)
   circuitBreakerActive: boolean; // 熔断开关
 }
+
+export interface LiveEquityPoint {
+  time: string;
+  equity: number;
+  marginUtilizationPct: number;
+}
+
+export type PortfolioAllocationMode = "EQUAL_WEIGHT" | "RISK_PARITY";
+
+export interface PortfolioLegSummary {
+  symbol: string;
+  name: string;
+  sector: MarketSector;
+  weight: number; // 0..1 资金权重
+  allocatedCapital: number;
+  netProfit: number;
+  totalReturnPct: number;
+  outOfSampleReturnPct: number;
+  sharpeRatio: number;
+  outOfSampleSharpe: number;
+  maxDrawdownPct: number;
+  totalTrades: number;
+  winRatePct: number;
+}
+
+export interface PortfolioBacktestResult {
+  symbols: string[];
+  allocationMode: PortfolioAllocationMode;
+  initialCapital: number;
+  equityCurve: EquityPoint[];
+  splitIndex: number;
+  inSample: SampleWindowMetrics;
+  outOfSample: SampleWindowMetrics;
+  legs: PortfolioLegSummary[];
+  correlationMatrix: number[][];
+  metrics: {
+    finalEquity: number;
+    netProfit: number;
+    totalReturnPct: number;
+    annualizedReturnPct: number;
+    sharpeRatio: number;
+    sortinoRatio: number;
+    calmarRatio: number;
+    maxDrawdownPct: number;
+    maxDrawdownAmount: number;
+    weightedAvgLegDrawdownPct: number;
+    diversificationReductionPct: number; // 分散化降低的最大回撤百分点
+    totalTrades: number;
+  };
+}
+
+export interface SeedPathMetrics {
+  seedOffset: number;
+  fullReturnPct: number;
+  outOfSampleReturnPct: number;
+  outOfSampleSharpe: number;
+  maxDrawdownPct: number;
+  outOfSampleTrades: number;
+}
+
+export interface SlippageSensitivityPoint {
+  slippageTicks: number;
+  totalReturnPct: number;
+  outOfSampleReturnPct: number;
+  sharpeRatio: number;
+  outOfSampleSharpe: number;
+  totalSlippageCost: number;
+}
+
+export interface RobustnessStressResult {
+  paths: SeedPathMetrics[];
+  positiveOosCount: number;
+  medianOosReturnPct: number;
+  medianOosSharpe: number;
+  medianFullReturnPct: number;
+  worstMaxDrawdownPct: number;
+  slippageCurve: SlippageSensitivityPoint[];
+}

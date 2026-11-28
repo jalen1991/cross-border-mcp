@@ -1,8 +1,14 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import { FUTURES_CONTRACTS, getContractBySymbol } from "../data/contracts";
 import { calcCommission, calcRequiredMargin } from "../engine/backtester";
-import { AccountSummary } from "../engine/riskSimulator";
-import { LiveOrder, LivePosition, PositionSide, RiskRuleConfig } from "../types/futures";
+import { AccountSummary, computeStopTakePrices } from "../engine/riskSimulator";
+import {
+  LiveEquityPoint,
+  LiveOrder,
+  LivePosition,
+  PositionSide,
+  RiskRuleConfig,
+} from "../types/futures";
 import { formatCurrency, formatPct, formatPrice, formatSignedCurrency } from "../utils/format";
 
 interface LiveTradingDeskProps {
@@ -10,15 +16,26 @@ interface LiveTradingDeskProps {
   summary: AccountSummary;
   positions: LivePosition[];
   orders: LiveOrder[];
+  equityHistory: LiveEquityPoint[];
   riskRules: RiskRuleConfig;
   autoBotEnabled: boolean;
+  autoBotLots: number;
   activeStrategyName: string;
   lastRejectReason: string | null;
+  lastRiskAlert: string | null;
   onToggleAutoBot: () => void;
+  onChangeAutoBotLots: (lots: number) => void;
   onStepMarketTick: () => void;
-  onSubmitManualOrder: (symbol: string, side: PositionSide, lots: number) => void;
+  onSubmitManualOrder: (
+    symbol: string,
+    side: PositionSide,
+    lots: number,
+    stopLossPct: number,
+    takeProfitPct: number
+  ) => void;
   onClosePosition: (posId: string) => void;
   onCloseAllPositions: () => void;
+  onResetAccount: () => void;
   onUpdateRiskRules: (next: RiskRuleConfig) => void;
 }
 
@@ -27,24 +44,38 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
   summary,
   positions,
   orders,
+  equityHistory,
   riskRules,
   autoBotEnabled,
+  autoBotLots,
   activeStrategyName,
   lastRejectReason,
+  lastRiskAlert,
   onToggleAutoBot,
+  onChangeAutoBotLots,
   onStepMarketTick,
   onSubmitManualOrder,
   onClosePosition,
   onCloseAllPositions,
+  onResetAccount,
   onUpdateRiskRules,
 }) => {
   const [orderSymbol, setOrderSymbol] = useState<string>("RB2610");
   const [orderLots, setOrderLots] = useState<number>(2);
+  const [orderSlPct, setOrderSlPct] = useState<number>(2.0);
+  const [orderTpPct, setOrderTpPct] = useState<number>(4.5);
 
   const selectedContract = getContractBySymbol(orderSymbol);
   const currentQuote = quotes[orderSymbol] ?? selectedContract.basePrice;
   const estMargin = calcRequiredMargin(selectedContract, currentQuote, orderLots);
   const estComm = calcCommission(selectedContract, currentQuote, orderLots);
+  const previewLongSlTp = computeStopTakePrices(
+    orderSymbol,
+    "LONG",
+    currentQuote,
+    orderSlPct,
+    orderTpPct
+  );
 
   const riskBadgeClass =
     summary.riskDegreeLevel === "安全"
@@ -52,6 +83,31 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
       : summary.riskDegreeLevel === "预警"
         ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
         : "bg-rose-500/20 text-rose-300 border-rose-500/40";
+
+  // Compact SVG intraday equity sparkline
+  const sparkline = useMemo(() => {
+    const pts = equityHistory.slice(-60);
+    if (pts.length < 2) return null;
+    const w = 600;
+    const h = 84;
+    const padX = 8;
+    const padY = 10;
+    let minE = summary.initialBalance;
+    let maxE = summary.initialBalance;
+    for (const pt of pts) {
+      if (pt.equity < minE) minE = pt.equity;
+      if (pt.equity > maxE) maxE = pt.equity;
+    }
+    const span = Math.max(maxE - minE, summary.initialBalance * 0.002);
+    const xFor = (i: number) => padX + (i / (pts.length - 1)) * (w - padX * 2);
+    const yFor = (val: number) => padY + (h - padY * 2) - ((val - minE) / span) * (h - padY * 2);
+    const line = pts
+      .map((pt, i) => `${i === 0 ? "M" : "L"}${xFor(i).toFixed(1)},${yFor(pt.equity).toFixed(1)}`)
+      .join(" ");
+    const baseY = yFor(summary.initialBalance);
+    const latest = pts[pts.length - 1];
+    return { w, h, line, baseY, minE, maxE, latest, first: pts[0] };
+  }, [equityHistory, summary.initialBalance]);
 
   return (
     <div className="flex flex-col gap-5">
@@ -80,7 +136,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
           >
             {formatSignedCurrency(summary.unrealizedPnl)}
           </div>
-          <div className="text-xs text-slate-500 mt-0.5">逐笔盯市实时结算</div>
+          <div className="text-xs text-slate-500 mt-0.5">逐笔盯市 · 自动触发止盈止损</div>
         </div>
 
         <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5">
@@ -129,32 +185,43 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
           </div>
         </div>
 
-        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between">
-          <div className="text-xs text-slate-400">策略量化托管引擎</div>
-          <div className="flex items-center gap-2 mt-1">
+        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between gap-1.5">
+          <div className="flex items-center justify-between text-xs text-slate-400">
+            <span>策略托管引擎</span>
+            <label className="flex items-center gap-1 font-mono text-[11px] text-slate-300">
+              手数
+              <input
+                type="number"
+                min={1}
+                max={10}
+                value={autoBotLots}
+                onChange={(e) => onChangeAutoBotLots(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
+                className="w-10 bg-slate-950 border border-slate-700 rounded px-1 py-0.2 text-center text-slate-100"
+              />
+            </label>
+          </div>
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={onToggleAutoBot}
-              className={`flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold transition ${
+              className={`flex-1 py-1.5 px-2 rounded-lg text-xs font-semibold transition ${
                 autoBotEnabled
                   ? "bg-emerald-600 hover:bg-emerald-500 text-white"
                   : "bg-slate-800 hover:bg-slate-700 text-slate-200"
               }`}
             >
-              {autoBotEnabled ? "● 自动跟单运行中" : "○ 启动自动跟单"}
+              {autoBotEnabled ? "● 自动跟单中" : "○ 启动跟单"}
             </button>
             <button
               type="button"
               onClick={onStepMarketTick}
-              className="py-1.5 px-2.5 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-white text-xs font-medium transition"
+              className="py-1.5 px-2 rounded-lg bg-indigo-600/80 hover:bg-indigo-500 text-white text-xs font-medium transition"
               title="立即推进一拍Tick行情"
             >
               推进Tick
             </button>
           </div>
-          <div className="text-[11px] text-slate-500 truncate mt-1">
-            绑定: {activeStrategyName}
-          </div>
+          <div className="text-[11px] text-slate-500 truncate">绑定: {activeStrategyName}</div>
         </div>
       </div>
 
@@ -164,13 +231,19 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
         </div>
       )}
 
+      {lastRiskAlert && (
+        <div className="px-4 py-2.5 rounded-xl bg-amber-950/70 border border-amber-500/50 text-xs text-amber-200 flex items-center justify-between">
+          <span>盘中自动风控执行：{lastRiskAlert}</span>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Left: Manual Order Ticket + Pre-trade Risk Controls */}
         <div className="lg:col-span-4 flex flex-col gap-4">
           <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-3.5">
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-slate-100">模拟柜台闪电报单 (CTP仿真)</h3>
-              <span className="text-[11px] font-mono text-indigo-400">市价对手价撮合</span>
+              <span className="text-[11px] font-mono text-indigo-400">自动保存会话</span>
             </div>
 
             <div className="grid grid-cols-2 gap-3 text-xs">
@@ -201,6 +274,38 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               </div>
             </div>
 
+            {/* Protective SL/TP inputs */}
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="text-slate-400 block mb-1">
+                  附加止损 (%) <span className="text-slate-500">0=关闭</span>
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={15}
+                  step={0.5}
+                  value={orderSlPct}
+                  onChange={(e) => setOrderSlPct(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-emerald-300 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="text-slate-400 block mb-1">
+                  附加止盈 (%) <span className="text-slate-500">0=关闭</span>
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={30}
+                  step={0.5}
+                  value={orderTpPct}
+                  onChange={(e) => setOrderTpPct(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-rose-300 focus:outline-none focus:border-indigo-500"
+                />
+              </div>
+            </div>
+
             <div className="rounded-lg bg-slate-950/70 border border-slate-800/80 p-3 text-xs space-y-1.5 font-mono">
               <div className="flex justify-between">
                 <span className="text-slate-400">最新对手价:</span>
@@ -222,19 +327,37 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 <span className="text-slate-400">预计开仓手续费:</span>
                 <span className="text-slate-300">{formatCurrency(estComm, 2)}</span>
               </div>
+              {(orderSlPct > 0 || orderTpPct > 0) && (
+                <div className="flex justify-between pt-1 border-t border-slate-800/70">
+                  <span className="text-slate-400">做多参考 止损/止盈:</span>
+                  <span className="text-slate-200">
+                    {previewLongSlTp.stopLossPrice !== null
+                      ? formatPrice(previewLongSlTp.stopLossPrice, selectedContract.tickSize)
+                      : "--"}{" "}
+                    /{" "}
+                    {previewLongSlTp.takeProfitPrice !== null
+                      ? formatPrice(previewLongSlTp.takeProfitPrice, selectedContract.tickSize)
+                      : "--"}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="grid grid-cols-2 gap-3 pt-1">
               <button
                 type="button"
-                onClick={() => onSubmitManualOrder(orderSymbol, "LONG", orderLots)}
+                onClick={() =>
+                  onSubmitManualOrder(orderSymbol, "LONG", orderLots, orderSlPct, orderTpPct)
+                }
                 className="py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs transition shadow"
               >
                 买入开多 (Buy Long)
               </button>
               <button
                 type="button"
-                onClick={() => onSubmitManualOrder(orderSymbol, "SHORT", orderLots)}
+                onClick={() =>
+                  onSubmitManualOrder(orderSymbol, "SHORT", orderLots, orderSlPct, orderTpPct)
+                }
                 className="py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition shadow"
               >
                 卖出开空 (Sell Short)
@@ -288,6 +411,29 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
 
               <div>
                 <div className="flex justify-between mb-1">
+                  <span className="text-slate-400">自动强平风险度线</span>
+                  <span className="font-mono text-amber-300">
+                    {riskRules.autoForceCloseMarginPct}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={60}
+                  max={100}
+                  step={5}
+                  value={riskRules.autoForceCloseMarginPct}
+                  onChange={(e) =>
+                    onUpdateRiskRules({
+                      ...riskRules,
+                      autoForceCloseMarginPct: Number(e.target.value),
+                    })
+                  }
+                  className="w-full accent-indigo-500"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between mb-1">
                   <span className="text-slate-400">单笔最大报单手数上限</span>
                   <span className="font-mono text-slate-200">{riskRules.maxSingleOrderLots} 手</span>
                 </div>
@@ -327,12 +473,62 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   className="w-full accent-indigo-500"
                 />
               </div>
+
+              <div className="pt-2 border-t border-slate-800/80 flex justify-end">
+                <button
+                  type="button"
+                  onClick={onResetAccount}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs transition"
+                >
+                  重置仿真账户 (¥1,000,000)
+                </button>
+              </div>
             </div>
           </div>
         </div>
 
-        {/* Right: Active Positions & Order Blotter */}
+        {/* Right: Intraday Equity Sparkline, Active Positions & Order Blotter */}
         <div className="lg:col-span-8 flex flex-col gap-4">
+          {sparkline && (
+            <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2 text-xs">
+                <span className="font-semibold text-slate-100">
+                  模拟账户盘中实时权益曲线 ({equityHistory.length} 拍)
+                </span>
+                <span className="font-mono text-slate-400">
+                  区间 {formatCurrency(sparkline.minE)} ~ {formatCurrency(sparkline.maxE)} · 最新{" "}
+                  <b
+                    className={
+                      sparkline.latest.equity >= summary.initialBalance
+                        ? "text-rose-400"
+                        : "text-emerald-400"
+                    }
+                  >
+                    {formatCurrency(sparkline.latest.equity)}
+                  </b>
+                </span>
+              </div>
+              <svg viewBox={`0 0 ${sparkline.w} ${sparkline.h}`} className="w-full h-20 block">
+                <line
+                  x1={8}
+                  y1={sparkline.baseY}
+                  x2={sparkline.w - 8}
+                  y2={sparkline.baseY}
+                  stroke="#475569"
+                  strokeDasharray="4 4"
+                />
+                <path
+                  d={sparkline.line}
+                  fill="none"
+                  stroke={
+                    sparkline.latest.equity >= summary.initialBalance ? "#fb7185" : "#34d399"
+                  }
+                  strokeWidth={2}
+                />
+              </svg>
+            </div>
+          )}
+
           <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4">
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-slate-100">
@@ -353,14 +549,14 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               <table className="w-full text-xs text-left">
                 <thead>
                   <tr className="text-slate-400 border-b border-slate-800">
-                    <th className="py-2 pr-3">合约</th>
+                    <th className="py-2 pr-2">合约</th>
                     <th className="py-2 px-2">方向</th>
                     <th className="py-2 px-2 text-right">手数</th>
                     <th className="py-2 px-2 text-right">开仓均价</th>
                     <th className="py-2 px-2 text-right">最新价</th>
+                    <th className="py-2 px-2 text-right">止损 / 止盈价</th>
                     <th className="py-2 px-2 text-right">占用保证金</th>
                     <th className="py-2 px-2 text-right">逐笔浮盈</th>
-                    <th className="py-2 px-2">归属策略</th>
                     <th className="py-2 pl-2 text-right">操作</th>
                   </tr>
                 </thead>
@@ -376,9 +572,11 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                       const c = getContractBySymbol(pos.symbol);
                       return (
                         <tr key={pos.id} className="hover:bg-slate-800/40">
-                          <td className="py-2.5 pr-3">
+                          <td className="py-2.5 pr-2">
                             <div className="font-semibold text-slate-100">{pos.symbol}</div>
-                            <div className="text-[11px] text-slate-400 font-sans">{pos.name}</div>
+                            <div className="text-[11px] text-slate-400 font-sans">
+                              {pos.name} · {pos.strategyTag}
+                            </div>
                           </td>
                           <td className="py-2.5 px-2">
                             <span
@@ -388,7 +586,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                                   : "bg-emerald-500/20 text-emerald-300"
                               }`}
                             >
-                              {pos.side === "LONG" ? "多头 LONG" : "空头 SHORT"}
+                              {pos.side === "LONG" ? "多头" : "空头"}
                             </span>
                           </td>
                           <td className="py-2.5 px-2 text-right text-slate-200">{pos.lots}</td>
@@ -397,6 +595,19 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                           </td>
                           <td className="py-2.5 px-2 text-right text-slate-100 font-semibold">
                             {formatPrice(pos.lastPrice, c.tickSize)}
+                          </td>
+                          <td className="py-2.5 px-2 text-right text-[11px]">
+                            <span className="text-emerald-400">
+                              {pos.stopLossPrice !== null
+                                ? formatPrice(pos.stopLossPrice, c.tickSize)
+                                : "--"}
+                            </span>
+                            <span className="text-slate-600 mx-1">/</span>
+                            <span className="text-rose-400">
+                              {pos.takeProfitPrice !== null
+                                ? formatPrice(pos.takeProfitPrice, c.tickSize)
+                                : "--"}
+                            </span>
                           </td>
                           <td className="py-2.5 px-2 text-right text-sky-400">
                             {formatCurrency(pos.marginUsed)}
@@ -409,7 +620,6 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                             {formatSignedCurrency(pos.unrealizedPnl)} (
                             {formatPct(pos.returnOnMarginPct, 1)})
                           </td>
-                          <td className="py-2.5 px-2 font-sans text-slate-400">{pos.strategyTag}</td>
                           <td className="py-2.5 pl-2 text-right">
                             <button
                               type="button"
@@ -449,43 +659,56 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   {orders.map((ord) => (
                     <tr key={ord.id} className="hover:bg-slate-800/30">
                       <td className="py-2 pr-2 text-slate-400">{ord.id}</td>
-                      <td className="py-2 px-2 text-slate-300">{ord.time}</td>
-                      <td className="py-2 px-2 text-slate-100 font-semibold">{ord.symbol}</td>
+                      <td className="py-2 px-2 text-slate-400">{ord.time}</td>
+                      <td className="py-2 px-2 text-slate-200">{ord.symbol}</td>
                       <td className="py-2 px-2 font-sans">
                         <span
                           className={
                             ord.side === "LONG" ? "text-rose-400" : "text-emerald-400"
                           }
                         >
-                          {ord.side === "LONG" ? "买" : "卖"}
-                          {ord.offset === "OPEN" ? "开仓" : "平仓"}
+                          {ord.offset === "OPEN"
+                            ? ord.side === "LONG"
+                              ? "买开"
+                              : "卖开"
+                            : ord.side === "LONG"
+                              ? "买平"
+                              : "卖平"}
                         </span>
                       </td>
                       <td className="py-2 px-2 text-right text-slate-200">{ord.lots}</td>
-                      <td className="py-2 px-2 text-right text-slate-200">{ord.price}</td>
-                      <td className="py-2 px-2 font-sans">
+                      <td className="py-2 px-2 text-right text-slate-200">
+                        {formatPrice(ord.price, getContractBySymbol(ord.symbol).tickSize)}
+                      </td>
+                      <td className="py-2 px-2">
                         <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] ${
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-sans ${
                             ord.status === "FILLED"
                               ? "bg-emerald-500/20 text-emerald-300"
-                              : "bg-rose-500/20 text-rose-300"
+                              : ord.status === "REJECTED"
+                                ? "bg-rose-500/20 text-rose-300"
+                                : "bg-amber-500/20 text-amber-300"
                           }`}
                         >
-                          {ord.status === "FILLED" ? "全部成交" : "风控拒单"}
+                          {ord.status === "FILLED"
+                            ? "已成交"
+                            : ord.status === "REJECTED"
+                              ? "风控拒单"
+                              : "挂单中"}
                         </span>
                       </td>
                       <td className="py-2 pl-2 font-sans text-slate-400">
                         {ord.source}
                         {ord.realizedPnl !== undefined && (
                           <span
-                            className={`ml-1.5 font-mono ${
+                            className={`ml-2 font-mono ${
                               ord.realizedPnl >= 0 ? "text-rose-400" : "text-emerald-400"
                             }`}
                           >
-                            ({formatSignedCurrency(ord.realizedPnl)})
+                            净盈亏 {formatSignedCurrency(ord.realizedPnl)}
                           </span>
                         )}
-                        {ord.note && <span className="text-rose-300 ml-1">({ord.note})</span>}
+                        {ord.note && <span className="ml-2 text-amber-300">({ord.note})</span>}
                       </td>
                     </tr>
                   ))}

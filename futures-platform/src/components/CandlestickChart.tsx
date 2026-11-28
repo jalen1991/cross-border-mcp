@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { Candle, FuturesContract, SignalEvent } from "../types/futures";
 import { formatPrice } from "../utils/format";
 
@@ -8,6 +8,7 @@ interface CandlestickChartProps {
   indicators: Record<string, (number | null)[]>;
   signals: SignalEvent[];
   visibleBars?: number;
+  splitIndex?: number;
 }
 
 const INDICATOR_COLORS = ["#fbbf24", "#38bdf8", "#c084fc", "#34d399"];
@@ -18,13 +19,22 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
   indicators,
   signals,
   visibleBars = 120,
+  splitIndex,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [panOffset, setPanOffset] = useState<number>(0);
+  const [zoomBars, setZoomBars] = useState<number>(visibleBars);
+
+  useEffect(() => {
+    setPanOffset(0);
+    setHoverIdx(null);
+  }, [contract.symbol, candles.length]);
 
   const total = candles.length;
-  const count = Math.min(visibleBars, total);
-  const endIdx = Math.max(count, total - panOffset);
+  const count = Math.min(zoomBars, total);
+  const maxPan = Math.max(0, total - count);
+  const clampedPan = Math.min(panOffset, maxPan);
+  const endIdx = Math.max(count, total - clampedPan);
   const startIdx = Math.max(0, endIdx - count);
 
   const slice = useMemo(() => candles.slice(startIdx, endIdx), [candles, startIdx, endIdx]);
@@ -157,10 +167,29 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             );
           })}
           <div className="flex items-center gap-1 ml-2">
+            {[60, 120, 240].map((bars) => (
+              <button
+                key={bars}
+                type="button"
+                onClick={() => {
+                  setZoomBars(bars);
+                  setPanOffset((p) => Math.min(p, Math.max(0, total - Math.min(bars, total))));
+                }}
+                className={`px-1.5 py-0.5 rounded font-mono text-[11px] transition ${
+                  zoomBars === bars
+                    ? "bg-indigo-600 text-white"
+                    : "bg-slate-800 hover:bg-slate-700 text-slate-300"
+                }`}
+                title={`视窗显示 ${bars} 根K线`}
+              >
+                {bars}
+              </button>
+            ))}
             <button
               type="button"
-              onClick={() => setPanOffset((p) => Math.min(Math.max(0, total - count), p + 30))}
-              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs transition"
+              onClick={() => setPanOffset((p) => Math.min(maxPan, p + 30))}
+              disabled={clampedPan >= maxPan}
+              className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-300 text-xs transition ml-1"
               title="向历史回溯"
             >
               ◀ 早期
@@ -168,7 +197,7 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             <button
               type="button"
               onClick={() => setPanOffset((p) => Math.max(0, p - 30))}
-              disabled={panOffset === 0}
+              disabled={clampedPan === 0}
               className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-300 text-xs transition"
               title="向最新推进"
             >
@@ -241,6 +270,39 @@ export const CandlestickChart: React.FC<CandlestickChartProps> = ({
             stroke="#334155"
             strokeWidth={1}
           />
+
+          {/* Out-of-Sample Split Marker if visible in current window */}
+          {splitIndex !== undefined && splitIndex >= startIdx && splitIndex < endIdx && (
+            <g>
+              <rect
+                x={xFor(splitIndex - startIdx)}
+                y={padTop}
+                width={Math.max(0, width - padRight - xFor(splitIndex - startIdx))}
+                height={volTop + volHeight - padTop}
+                fill="#06b6d4"
+                fillOpacity={0.045}
+              />
+              <line
+                x1={xFor(splitIndex - startIdx)}
+                y1={padTop}
+                x2={xFor(splitIndex - startIdx)}
+                y2={volTop + volHeight}
+                stroke="#22d3ee"
+                strokeOpacity={0.65}
+                strokeDasharray="4 3"
+                strokeWidth={1.1}
+              />
+              <text
+                x={xFor(splitIndex - startIdx) + 5}
+                y={padTop + 11}
+                fill="#67e8f9"
+                fontSize="9.5"
+                fontWeight="600"
+              >
+                样本外起点
+              </text>
+            </g>
+          )}
 
           {/* Candlesticks & Volume Bars (Chinese Futures Convention: Red = Up, Green = Down) */}
           {slice.map((c, i) => {

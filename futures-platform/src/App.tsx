@@ -1,10 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
   Cpu,
   Download,
   Layers,
+  PieChart,
   Play,
   ShieldAlert,
   Sliders,
@@ -15,13 +16,25 @@ import { CandlestickChart } from "./components/CandlestickChart";
 import { EquityDrawdownChart } from "./components/EquityDrawdownChart";
 import { LiveTradingDesk } from "./components/LiveTradingDesk";
 import { OptimizationHeatmap } from "./components/OptimizationHeatmap";
+import { PortfolioLab } from "./components/PortfolioLab";
+import { RobustnessPanel } from "./components/RobustnessPanel";
 import { StrategyLeaderboard } from "./components/StrategyLeaderboard";
 import { FUTURES_CONTRACTS, getContractBySymbol, roundToTick } from "./data/contracts";
 import { generateMarketCandles } from "./data/marketGenerator";
-import { calcCommission, calcRequiredMargin, compareStrategies, runBacktest, runParameterOptimization } from "./engine/backtester";
+import {
+  calcCommission,
+  calcRequiredMargin,
+  compareStrategies,
+  runBacktest,
+  runParameterOptimization,
+  runRobustnessStressTest,
+} from "./engine/backtester";
+import { runPortfolioBacktest } from "./engine/portfolio";
 import {
   computeAccountSummary,
+  computeStopTakePrices,
   createInitialSeedPositions,
+  evaluateTickRiskEvents,
   markPositionsToMarket,
   validateNewOrder,
 } from "./engine/riskSimulator";
@@ -32,8 +45,10 @@ import {
 } from "./engine/strategies";
 import {
   BacktestConfig,
+  LiveEquityPoint,
   LiveOrder,
   LivePosition,
+  PortfolioAllocationMode,
   PositionSide,
   RiskRuleConfig,
   StrategyId,
@@ -41,7 +56,52 @@ import {
 } from "./types/futures";
 import { formatCurrency, formatPct, formatPrice, formatSignedCurrency } from "./utils/format";
 
-type WorkspaceTab = "studio" | "optimizer" | "live" | "contracts";
+type WorkspaceTab = "studio" | "optimizer" | "portfolio" | "live" | "contracts";
+
+const PAPER_STORAGE_KEY = "alphaquant_futures_paper_v2";
+
+interface PersistedPaperState {
+  cashBalance: number;
+  realizedPnl: number;
+  positions: LivePosition[];
+  orders: LiveOrder[];
+  riskRules: RiskRuleConfig;
+  equityHistory: LiveEquityPoint[];
+}
+
+const DEFAULT_RISK_RULES: RiskRuleConfig = {
+  maxMarginUtilizationPct: 70,
+  maxDailyLossPct: 5,
+  maxSingleOrderLots: 25,
+  autoForceCloseMarginPct: 95,
+  circuitBreakerActive: true,
+};
+
+function loadPaperState(): PersistedPaperState | null {
+  try {
+    const raw = window.localStorage.getItem(PAPER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedPaperState>;
+    if (
+      typeof parsed.cashBalance !== "number" ||
+      typeof parsed.realizedPnl !== "number" ||
+      !Array.isArray(parsed.positions) ||
+      !Array.isArray(parsed.orders)
+    ) {
+      return null;
+    }
+    return {
+      cashBalance: parsed.cashBalance,
+      realizedPnl: parsed.realizedPnl,
+      positions: parsed.positions,
+      orders: parsed.orders,
+      riskRules: { ...DEFAULT_RISK_RULES, ...(parsed.riskRules ?? {}) },
+      equityHistory: Array.isArray(parsed.equityHistory) ? parsed.equityHistory : [],
+    };
+  } catch {
+    return null;
+  }
+}
 
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("studio");
@@ -111,6 +171,51 @@ export const App: React.FC = () => {
     return runParameterOptimization(backtestConfig, 6);
   }, [activeTab, backtestConfig]);
 
+  const robustnessResult = useMemo(() => {
+    if (activeTab !== "optimizer") return null;
+    return runRobustnessStressTest(backtestConfig, 12);
+  }, [activeTab, backtestConfig]);
+
+  // Multi-Contract CTA Portfolio State
+  const [portfolioSymbols, setPortfolioSymbols] = useState<string[]>([
+    "RB2610",
+    "AU2612",
+    "IF2612",
+    "SC2611",
+  ]);
+  const [portfolioAllocMode, setPortfolioAllocMode] =
+    useState<PortfolioAllocationMode>("RISK_PARITY");
+
+  const portfolioResult = useMemo(() => {
+    if (activeTab !== "portfolio") return null;
+    return runPortfolioBacktest(backtestConfig, portfolioSymbols, portfolioAllocMode);
+  }, [activeTab, backtestConfig, portfolioSymbols, portfolioAllocMode]);
+
+  const handleTogglePortfolioSymbol = (sym: string) => {
+    setPortfolioSymbols((prev) => {
+      if (prev.includes(sym)) {
+        return prev.length > 1 ? prev.filter((s) => s !== sym) : prev;
+      }
+      return [...prev, sym];
+    });
+  };
+
+  // Long vs. Short trade attribution for Studio
+  const sideAttribution = useMemo(() => {
+    const calc = (side: PositionSide) => {
+      const list = backtestResult.trades.filter((t) => t.side === side);
+      const wins = list.filter((t) => t.netPnl > 0).length;
+      const netPnl = list.reduce((s, t) => s + t.netPnl, 0);
+      return {
+        count: list.length,
+        wins,
+        winRatePct: list.length > 0 ? (wins / list.length) * 100 : 0,
+        netPnl,
+      };
+    };
+    return { long: calc("LONG"), short: calc("SHORT") };
+  }, [backtestResult.trades]);
+
   // Live Paper-Trading & Risk Center State
   const initialQuotes = useMemo(() => {
     const q: Record<string, number> = {};
@@ -130,21 +235,41 @@ export const App: React.FC = () => {
     return p;
   });
 
+  const savedPaper = useMemo(() => loadPaperState(), []);
   const seed = useMemo(() => createInitialSeedPositions(initialQuotes), [initialQuotes]);
   const [liveInitialBalance] = useState<number>(1_000_000);
-  const [liveCashBalance, setLiveCashBalance] = useState<number>(1_000_000);
-  const [liveRealizedPnl, setLiveRealizedPnl] = useState<number>(0);
-  const [livePositions, setLivePositions] = useState<LivePosition[]>(seed.positions);
-  const [liveOrders, setLiveOrders] = useState<LiveOrder[]>(seed.orders);
-  const [autoBotEnabled, setAutoBotEnabled] = useState<boolean>(false);
-  const [lastRejectReason, setLastRejectReason] = useState<string | null>(null);
-  const [riskRules, setRiskRules] = useState<RiskRuleConfig>({
-    maxMarginUtilizationPct: 70,
-    maxDailyLossPct: 5,
-    maxSingleOrderLots: 25,
-    autoForceCloseMarginPct: 95,
-    circuitBreakerActive: true,
+  const [liveCashBalance, setLiveCashBalance] = useState<number>(
+    savedPaper?.cashBalance ?? 1_000_000
+  );
+  const [liveRealizedPnl, setLiveRealizedPnl] = useState<number>(savedPaper?.realizedPnl ?? 0);
+  const [livePositions, setLivePositions] = useState<LivePosition[]>(
+    savedPaper ? markPositionsToMarket(savedPaper.positions, initialQuotes) : seed.positions
+  );
+  const [liveOrders, setLiveOrders] = useState<LiveOrder[]>(savedPaper?.orders ?? seed.orders);
+  const [riskRules, setRiskRules] = useState<RiskRuleConfig>(
+    savedPaper?.riskRules ?? DEFAULT_RISK_RULES
+  );
+  const [liveEquityHistory, setLiveEquityHistory] = useState<LiveEquityPoint[]>(() => {
+    if (savedPaper && savedPaper.equityHistory.length > 0) return savedPaper.equityHistory;
+    const initSummary = computeAccountSummary(
+      1_000_000,
+      savedPaper?.cashBalance ?? 1_000_000,
+      savedPaper?.realizedPnl ?? 0,
+      savedPaper ? savedPaper.positions : seed.positions,
+      savedPaper?.riskRules ?? DEFAULT_RISK_RULES
+    );
+    return [
+      {
+        time: new Date().toTimeString().slice(0, 8),
+        equity: initSummary.dynamicEquity,
+        marginUtilizationPct: initSummary.marginUtilizationPct,
+      },
+    ];
   });
+  const [autoBotEnabled, setAutoBotEnabled] = useState<boolean>(false);
+  const [autoBotLots, setAutoBotLots] = useState<number>(1);
+  const [lastRejectReason, setLastRejectReason] = useState<string | null>(null);
+  const [lastRiskAlert, setLastRiskAlert] = useState<string | null>(null);
 
   const accountSummary = useMemo(
     () =>
@@ -158,21 +283,95 @@ export const App: React.FC = () => {
     [liveInitialBalance, liveCashBalance, liveRealizedPnl, livePositions, riskRules]
   );
 
+  const liveStateRef = useRef({
+    quotes: liveQuotes,
+    cashBalance: liveCashBalance,
+    realizedPnl: liveRealizedPnl,
+    positions: livePositions,
+    ordersCount: liveOrders.length,
+    riskRules,
+  });
+  liveStateRef.current = {
+    quotes: liveQuotes,
+    cashBalance: liveCashBalance,
+    realizedPnl: liveRealizedPnl,
+    positions: livePositions,
+    ordersCount: liveOrders.length,
+    riskRules,
+  };
+
+  useEffect(() => {
+    try {
+      const payload: PersistedPaperState = {
+        cashBalance: liveCashBalance,
+        realizedPnl: liveRealizedPnl,
+        positions: livePositions,
+        orders: liveOrders.slice(0, 80),
+        riskRules,
+        equityHistory: liveEquityHistory.slice(-120),
+      };
+      window.localStorage.setItem(PAPER_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota / private mode failures
+    }
+  }, [liveCashBalance, liveRealizedPnl, livePositions, liveOrders, riskRules, liveEquityHistory]);
+
+  const nowTimeStr = () => {
+    const d = new Date();
+    return d.toTimeString().slice(0, 8);
+  };
+
   const stepMarketTick = useCallback(() => {
-    setLiveQuotes((prev) => {
-      const next: Record<string, number> = { ...prev };
-      for (const c of FUTURES_CONTRACTS) {
-        const curr = prev[c.symbol] ?? c.basePrice;
-        const delta = (Math.random() - 0.492) * c.volatility * 0.25 * curr;
-        next[c.symbol] = Math.max(
-          c.tickSize * 10,
-          roundToTick(curr + delta, c.tickSize)
-        );
-      }
-      setLivePositions((posList) => markPositionsToMarket(posList, next));
-      return next;
-    });
-  }, []);
+    const st = liveStateRef.current;
+    const nextQuotes: Record<string, number> = { ...st.quotes };
+    for (const c of FUTURES_CONTRACTS) {
+      const curr = st.quotes[c.symbol] ?? c.basePrice;
+      const delta = (Math.random() - 0.492) * c.volatility * 0.25 * curr;
+      nextQuotes[c.symbol] = Math.max(
+        c.tickSize * 10,
+        roundToTick(curr + delta, c.tickSize)
+      );
+    }
+
+    const tickTime = nowTimeStr();
+    const resolution = evaluateTickRiskEvents(
+      liveInitialBalance,
+      st.cashBalance,
+      st.realizedPnl,
+      st.positions,
+      nextQuotes,
+      st.riskRules,
+      8000 + st.ordersCount + 1,
+      tickTime
+    );
+
+    const nextCash = st.cashBalance + resolution.netRealizedDelta;
+    const nextRealized = st.realizedPnl + resolution.netRealizedDelta;
+    const nextSummary = computeAccountSummary(
+      liveInitialBalance,
+      nextCash,
+      nextRealized,
+      resolution.positions,
+      st.riskRules
+    );
+
+    setLiveQuotes(nextQuotes);
+    setLivePositions(resolution.positions);
+    if (resolution.closedOrders.length > 0) {
+      setLiveCashBalance(nextCash);
+      setLiveRealizedPnl(nextRealized);
+      setLiveOrders((prev) => [...resolution.closedOrders, ...prev]);
+      setLastRiskAlert(resolution.alerts[resolution.alerts.length - 1]);
+    }
+    setLiveEquityHistory((prev) => [
+      ...prev.slice(-119),
+      {
+        time: tickTime,
+        equity: nextSummary.dynamicEquity,
+        marginUtilizationPct: nextSummary.marginUtilizationPct,
+      },
+    ]);
+  }, [liveInitialBalance]);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -181,13 +380,15 @@ export const App: React.FC = () => {
     return () => window.clearInterval(timer);
   }, [stepMarketTick]);
 
-  const nowTimeStr = () => {
-    const d = new Date();
-    return d.toTimeString().slice(0, 8);
-  };
-
   const handleSubmitOrder = useCallback(
-    (ordSymbol: string, side: PositionSide, lots: number, sourceLabel = "手工闪电报单") => {
+    (
+      ordSymbol: string,
+      side: PositionSide,
+      lots: number,
+      sourceLabel = "手工闪电报单",
+      slPct = 0,
+      tpPct = 0
+    ) => {
       const contract = getContractBySymbol(ordSymbol);
       const execPrice = liveQuotes[ordSymbol] ?? contract.basePrice;
       const check = validateNewOrder(
@@ -223,6 +424,13 @@ export const App: React.FC = () => {
       setLastRejectReason(null);
       const comm = calcCommission(contract, execPrice, lots);
       setLiveCashBalance((b) => b - comm);
+      const { stopLossPrice, takeProfitPrice } = computeStopTakePrices(
+        ordSymbol,
+        side,
+        execPrice,
+        slPct,
+        tpPct
+      );
 
       setLivePositions((prev) => {
         const existingIdx = prev.findIndex(
@@ -233,14 +441,24 @@ export const App: React.FC = () => {
           const totalLots = existing.lots + lots;
           const avgEntry =
             (existing.avgEntryPrice * existing.lots + execPrice * lots) / totalLots;
+          const roundedAvg = roundToTick(avgEntry, contract.tickSize);
+          const mergedSlTp =
+            slPct > 0 || tpPct > 0
+              ? computeStopTakePrices(ordSymbol, side, roundedAvg, slPct, tpPct)
+              : {
+                  stopLossPrice: existing.stopLossPrice,
+                  takeProfitPrice: existing.takeProfitPrice,
+                };
           const updated: LivePosition = {
             ...existing,
             lots: totalLots,
-            avgEntryPrice: roundToTick(avgEntry, contract.tickSize),
+            avgEntryPrice: roundedAvg,
             lastPrice: execPrice,
+            stopLossPrice: mergedSlTp.stopLossPrice,
+            takeProfitPrice: mergedSlTp.takeProfitPrice,
             marginUsed: calcRequiredMargin(contract, execPrice, totalLots),
             unrealizedPnl:
-              (side === "LONG" ? execPrice - avgEntry : avgEntry - execPrice) *
+              (side === "LONG" ? execPrice - roundedAvg : roundedAvg - execPrice) *
               contract.multiplier *
               totalLots,
           };
@@ -261,8 +479,8 @@ export const App: React.FC = () => {
           marginUsed: calcRequiredMargin(contract, execPrice, lots),
           unrealizedPnl: 0,
           returnOnMarginPct: 0,
-          stopLossPrice: null,
-          takeProfitPrice: null,
+          stopLossPrice,
+          takeProfitPrice,
           strategyTag: sourceLabel,
           openedAt: nowTimeStr(),
         };
@@ -288,10 +506,49 @@ export const App: React.FC = () => {
     [liveQuotes, accountSummary, riskRules]
   );
 
-  // Auto-bot periodic signal execution when enabled
+  const handleClosePosition = useCallback(
+    (posId: string, sourceLabel = "手工市价平仓") => {
+      const target = liveStateRef.current.positions.find((p) => p.id === posId);
+      if (!target) return;
+      const contract = getContractBySymbol(target.symbol);
+      const exitPrice = liveStateRef.current.quotes[target.symbol] ?? target.lastPrice;
+      const comm = calcCommission(contract, exitPrice, target.lots);
+      const gross =
+        (target.side === "LONG"
+          ? exitPrice - target.avgEntryPrice
+          : target.avgEntryPrice - exitPrice) *
+        contract.multiplier *
+        target.lots;
+      const netRealized = gross - comm;
+
+      setLiveCashBalance((b) => b + netRealized);
+      setLiveRealizedPnl((r) => r + netRealized);
+      setLivePositions((prev) => prev.filter((p) => p.id !== posId));
+      setLiveOrders((prev) => [
+        {
+          id: `ORD-${8000 + prev.length + 1}`,
+          time: nowTimeStr(),
+          symbol: target.symbol,
+          side: target.side === "LONG" ? "SHORT" : "LONG",
+          offset: "CLOSE",
+          lots: target.lots,
+          price: exitPrice,
+          status: "FILLED",
+          source: sourceLabel,
+          commission: comm,
+          realizedPnl: netRealized,
+        },
+        ...prev,
+      ]);
+    },
+    []
+  );
+
+  // Auto-bot periodic signal execution: opens, closes opposite side, and attaches workbench SL/TP
   useEffect(() => {
     if (!autoBotEnabled) return;
     const def = getStrategyDefinition(strategyId);
+    const botTag = `${def.name.split(" ")[0]} 自动托管`;
     const botTimer = window.setInterval(() => {
       const targetSymbol = symbol;
       const lastSig = backtestResult.signals[backtestResult.signals.length - 1];
@@ -299,51 +556,68 @@ export const App: React.FC = () => {
         lastSig && (lastSig.action === "OPEN_SHORT" || lastSig.action === "REVERSE_TO_SHORT")
           ? "SHORT"
           : "LONG";
-      setLivePositions((currPos) => {
-        const alreadyHas = currPos.some((p) => p.symbol === targetSymbol);
-        if (!alreadyHas) {
-          setTimeout(() => {
-            handleSubmitOrder(targetSymbol, preferSide, 1, `${def.name.split(" ")[0]} 自动托管`);
-          }, 0);
-        }
-        return currPos;
-      });
+      const currPositions = liveStateRef.current.positions;
+      const opposing = currPositions.find(
+        (p) => p.symbol === targetSymbol && p.side !== preferSide
+      );
+      if (opposing) {
+        handleClosePosition(opposing.id, `${botTag} 信号反手平仓`);
+      }
+      const sameSide = currPositions.some(
+        (p) => p.symbol === targetSymbol && p.side === preferSide
+      );
+      if (!sameSide) {
+        handleSubmitOrder(
+          targetSymbol,
+          preferSide,
+          autoBotLots,
+          botTag,
+          stopLossPct,
+          takeProfitPct
+        );
+      }
     }, 5000);
     return () => window.clearInterval(botTimer);
-  }, [autoBotEnabled, symbol, strategyId, backtestResult.signals, handleSubmitOrder]);
+  }, [
+    autoBotEnabled,
+    autoBotLots,
+    symbol,
+    strategyId,
+    stopLossPct,
+    takeProfitPct,
+    backtestResult.signals,
+    handleSubmitOrder,
+    handleClosePosition,
+  ]);
 
-  const handleClosePosition = (posId: string) => {
-    const target = livePositions.find((p) => p.id === posId);
-    if (!target) return;
-    const contract = getContractBySymbol(target.symbol);
-    const exitPrice = liveQuotes[target.symbol] ?? target.lastPrice;
-    const comm = calcCommission(contract, exitPrice, target.lots);
-    const gross =
-      (target.side === "LONG"
-        ? exitPrice - target.avgEntryPrice
-        : target.avgEntryPrice - exitPrice) *
-      contract.multiplier *
-      target.lots;
-    const netRealized = gross - comm;
-
-    setLiveCashBalance((b) => b + netRealized);
-    setLiveRealizedPnl((r) => r + netRealized);
-    setLivePositions((prev) => prev.filter((p) => p.id !== posId));
-    setLiveOrders((prev) => [
+  const handleResetPaperAccount = () => {
+    try {
+      window.localStorage.removeItem(PAPER_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    const fresh = createInitialSeedPositions(liveQuotes);
+    setLiveCashBalance(liveInitialBalance);
+    setLiveRealizedPnl(0);
+    setLivePositions(fresh.positions);
+    setLiveOrders(fresh.orders);
+    setRiskRules(DEFAULT_RISK_RULES);
+    setAutoBotEnabled(false);
+    setLastRejectReason(null);
+    setLastRiskAlert(null);
+    const freshSummary = computeAccountSummary(
+      liveInitialBalance,
+      liveInitialBalance,
+      0,
+      fresh.positions,
+      DEFAULT_RISK_RULES
+    );
+    setLiveEquityHistory([
       {
-        id: `ORD-${8000 + prev.length + 1}`,
         time: nowTimeStr(),
-        symbol: target.symbol,
-        side: target.side === "LONG" ? "SHORT" : "LONG",
-        offset: "CLOSE",
-        lots: target.lots,
-        price: exitPrice,
-        status: "FILLED",
-        source: "手工市价平仓",
-        commission: comm,
-        realizedPnl: netRealized,
+        equity: freshSummary.dynamicEquity,
+        marginUtilizationPct: freshSummary.marginUtilizationPct,
       },
-      ...prev,
     ]);
   };
 
@@ -483,7 +757,19 @@ export const App: React.FC = () => {
               }`}
             >
               <Sparkles className="w-3.5 h-3.5" />
-              参数寻优热力图
+              参数寻优与压测
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab("portfolio")}
+              className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition ${
+                activeTab === "portfolio"
+                  ? "bg-indigo-600 text-white shadow"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <PieChart className="w-3.5 h-3.5" />
+              多品种组合回测
             </button>
             <button
               type="button"
@@ -991,13 +1277,76 @@ export const App: React.FC = () => {
                 contract={backtestResult.contract}
                 indicators={backtestResult.indicators}
                 signals={backtestResult.signals}
+                splitIndex={backtestResult.splitIndex}
               />
 
-              {/* Equity & Drawdown Curve */}
+              {/* Equity & Drawdown Curve with 70/30 OOS Split & Buy-and-Hold Benchmark */}
               <EquityDrawdownChart
                 equityCurve={backtestResult.equityCurve}
                 initialCapital={initialCapital}
+                splitIndex={backtestResult.splitIndex}
+                showBenchmark
               />
+
+              {/* Long/Short Attribution & Monthly Returns Strip */}
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+                <div className="lg:col-span-5 bg-slate-900/90 border border-slate-800 rounded-xl p-3.5">
+                  <div className="text-xs font-semibold text-slate-200 mb-2">多空方向盈亏归因</div>
+                  <div className="grid grid-cols-2 gap-2.5 text-xs font-mono">
+                    <div className="rounded-lg bg-slate-950/70 border border-slate-800/90 p-2.5">
+                      <div className="flex items-center justify-between font-sans text-slate-400">
+                        <span>多头 LONG</span>
+                        <span className="font-mono text-slate-300">
+                          {sideAttribution.long.count} 笔 · 胜率{" "}
+                          {sideAttribution.long.winRatePct.toFixed(0)}%
+                        </span>
+                      </div>
+                      <div
+                        className={`text-sm font-bold mt-1 ${
+                          sideAttribution.long.netPnl >= 0 ? "text-rose-400" : "text-emerald-400"
+                        }`}
+                      >
+                        {formatSignedCurrency(sideAttribution.long.netPnl)}
+                      </div>
+                    </div>
+                    <div className="rounded-lg bg-slate-950/70 border border-slate-800/90 p-2.5">
+                      <div className="flex items-center justify-between font-sans text-slate-400">
+                        <span>空头 SHORT</span>
+                        <span className="font-mono text-slate-300">
+                          {sideAttribution.short.count} 笔 · 胜率{" "}
+                          {sideAttribution.short.winRatePct.toFixed(0)}%
+                        </span>
+                      </div>
+                      <div
+                        className={`text-sm font-bold mt-1 ${
+                          sideAttribution.short.netPnl >= 0 ? "text-rose-400" : "text-emerald-400"
+                        }`}
+                      >
+                        {formatSignedCurrency(sideAttribution.short.netPnl)}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-7 bg-slate-900/90 border border-slate-800 rounded-xl p-3.5">
+                  <div className="text-xs font-semibold text-slate-200 mb-2">分月度收益率归因</div>
+                  <div className="flex flex-wrap gap-2 font-mono text-xs">
+                    {backtestResult.monthlyReturns.map((m) => (
+                      <div
+                        key={m.month}
+                        className={`px-2.5 py-1.5 rounded-lg border ${
+                          m.returnPct >= 0
+                            ? "bg-rose-500/10 border-rose-500/30 text-rose-300"
+                            : "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                        }`}
+                      >
+                        <span className="text-slate-400 mr-1.5">{m.month}</span>
+                        <span className="font-semibold">{formatPct(m.returnPct, 2)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
 
               {/* Round-Trip Trade Records Table */}
               <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4">
@@ -1127,7 +1476,31 @@ export const App: React.FC = () => {
                 setActiveTab("studio");
               }}
             />
+
+            {robustnessResult && (
+              <RobustnessPanel
+                result={robustnessResult}
+                currentSlippageTicks={slippageTicks}
+              />
+            )}
           </div>
+        )}
+
+        {activeTab === "portfolio" && portfolioResult && (
+          <PortfolioLab
+            selectedSymbols={portfolioSymbols}
+            allocationMode={portfolioAllocMode}
+            activeStrategyName={activeStrategyDef.name}
+            timeframe={timeframe}
+            result={portfolioResult}
+            onToggleSymbol={handleTogglePortfolioSymbol}
+            onSelectPreset={(syms) => setPortfolioSymbols(syms)}
+            onChangeAllocationMode={setPortfolioAllocMode}
+            onInspectContract={(sym) => {
+              setSymbol(sym);
+              setActiveTab("studio");
+            }}
+          />
         )}
 
         {activeTab === "live" && (
@@ -1136,15 +1509,22 @@ export const App: React.FC = () => {
             summary={accountSummary}
             positions={livePositions}
             orders={liveOrders}
+            equityHistory={liveEquityHistory}
             riskRules={riskRules}
             autoBotEnabled={autoBotEnabled}
+            autoBotLots={autoBotLots}
             activeStrategyName={`${symbol} · ${activeStrategyDef.name}`}
             lastRejectReason={lastRejectReason}
+            lastRiskAlert={lastRiskAlert}
             onToggleAutoBot={() => setAutoBotEnabled((v) => !v)}
+            onChangeAutoBotLots={setAutoBotLots}
             onStepMarketTick={stepMarketTick}
-            onSubmitManualOrder={(sym, side, lots) => handleSubmitOrder(sym, side, lots)}
-            onClosePosition={handleClosePosition}
+            onSubmitManualOrder={(sym, side, lots, slPct, tpPct) =>
+              handleSubmitOrder(sym, side, lots, "手工闪电报单", slPct, tpPct)
+            }
+            onClosePosition={(posId) => handleClosePosition(posId, "手工市价平仓")}
             onCloseAllPositions={handleCloseAllPositions}
+            onResetAccount={handleResetPaperAccount}
             onUpdateRiskRules={setRiskRules}
           />
         )}
