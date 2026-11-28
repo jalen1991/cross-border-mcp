@@ -10,6 +10,7 @@ import {
   runRobustnessStressTest,
   SAMPLE_HOLDOUT_RATIO,
 } from "../engine/backtester";
+import { exportCandlesToCsv, parseHistoricalCsv } from "../engine/csvImporter";
 import { calcATR, calcBollingerBands, calcEMA, calcRSI, calcSMA } from "../engine/indicators";
 import { runPortfolioBacktest } from "../engine/portfolio";
 import {
@@ -17,9 +18,11 @@ import {
   computeStopTakePrices,
   evaluateTickRiskEvents,
   markPositionsToMarket,
+  matchWorkingLimitOrders,
   validateNewOrder,
 } from "../engine/riskSimulator";
 import { getDefaultParams, STRATEGY_DEFINITIONS } from "../engine/strategies";
+import { runWalkForwardValidation } from "../engine/walkForward";
 import { BacktestConfig, Candle, RiskRuleConfig } from "../types/futures";
 
 describe("Futures Quantitative Engine & Backtester", () => {
@@ -500,5 +503,135 @@ describe("Futures Quantitative Engine & Backtester", () => {
     expect(res2.positions).toHaveLength(0);
     expect(res2.closedOrders).toHaveLength(1);
     expect(res2.closedOrders[0].source).toContain("强平风控");
+  });
+
+  it("parses English and Chinese OHLCV CSVs with tick rounding and rejects malformed files", () => {
+    const rb = getContractBySymbol("RB2610");
+    const generated = generateMarketCandles(rb, "1h", 60);
+    const csv = exportCandlesToCsv(generated);
+    const roundTrip = parseHistoricalCsv(csv, rb);
+    expect(roundTrip.ok).toBe(true);
+    expect(roundTrip.candles).toHaveLength(60);
+    expect(roundTrip.candles[0].close).toBe(generated[0].close);
+
+    // Chinese headers with UTF-8 BOM and reverse chronological order
+    const zhRows = ["\uFEFF日期,开盘价,最高价,最低价,收盘价,成交量,持仓量"];
+    for (let i = 39; i >= 0; i--) {
+      const p = 3500 + i * 2;
+      zhRows.push(`2026-02-${String((i % 28) + 1).padStart(2, "0")} ${String(i % 24).padStart(2, "0")}:00,${p},${p + 5},${p - 5},${p + 1},12000,90000`);
+    }
+    const zhParsed = parseHistoricalCsv(zhRows.join("\n"), rb);
+    expect(zhParsed.ok).toBe(true);
+    expect(zhParsed.candles).toHaveLength(40);
+    for (let i = 1; i < zhParsed.candles.length; i++) {
+      expect(zhParsed.candles[i].timestamp).toBeGreaterThanOrEqual(zhParsed.candles[i - 1].timestamp);
+    }
+
+    // Rejects missing columns or too few rows
+    expect(parseHistoricalCsv("time,foo,bar\n1,2,3", rb).ok).toBe(false);
+    expect(parseHistoricalCsv("time,open,high,low,close\n2026-01-01,100,101,99,100", rb).ok).toBe(false);
+  });
+
+  it("runs rolling walk-forward validation across sequential folds and stitches OOS equity", () => {
+    const cfg: BacktestConfig = {
+      symbol: "RB2610",
+      timeframe: "1h",
+      strategyId: "dual_ma",
+      params: getDefaultParams("dual_ma"),
+      initialCapital: 1_000_000,
+      positionSizingMode: "RISK_PCT",
+      fixedLots: 5,
+      riskPctPerTrade: 2,
+      slippageTicks: 1,
+      stopLossPct: 2.5,
+      takeProfitPct: 6,
+      trailingAtrMult: 3,
+      barCount: 360,
+    };
+
+    const wfo = runWalkForwardValidation(cfg, 4, 4);
+    expect(wfo.folds).toHaveLength(4);
+    expect(wfo.stitchedOosEquity.length).toBeGreaterThan(100);
+    expect(Number.isFinite(wfo.stitchedOosReturnPct)).toBe(true);
+    expect(Number.isFinite(wfo.stitchedOosSharpe)).toBe(true);
+    expect(Number.isFinite(wfo.efficiencyRatio)).toBe(true);
+    for (const fold of wfo.folds) {
+      expect(fold.selectedParamX).toBeLessThan(fold.selectedParamY);
+      // Warmed-up indicators allow every fold to trade even when slowPeriod > test fold bars
+      expect(fold.testTrades).toBeGreaterThan(0);
+    }
+  });
+
+  it("matches working limit orders on tick cross and rejects risk-violating limit fills", () => {
+    const rules: RiskRuleConfig = {
+      maxMarginUtilizationPct: 70,
+      maxDailyLossPct: 5,
+      maxSingleOrderLots: 10,
+      autoForceCloseMarginPct: 95,
+      circuitBreakerActive: true,
+    };
+
+    const match = matchWorkingLimitOrders(
+      1_000_000,
+      1_000_000,
+      0,
+      [],
+      [
+        {
+          id: "ORD-9001",
+          time: "10:00:00",
+          symbol: "RB2610",
+          side: "LONG",
+          offset: "OPEN",
+          lots: 2,
+          price: 3450,
+          status: "WORKING",
+          source: "限价条件挂单",
+          commission: 0,
+          orderType: "LIMIT",
+          stopLossPct: 2,
+          takeProfitPct: 4,
+        },
+        {
+          id: "ORD-9002",
+          time: "10:00:00",
+          symbol: "SC2611",
+          side: "SHORT",
+          offset: "OPEN",
+          lots: 1,
+          price: 580,
+          status: "WORKING",
+          source: "限价条件挂单",
+          commission: 0,
+          orderType: "LIMIT",
+        },
+        {
+          id: "ORD-9003",
+          time: "10:00:00",
+          symbol: "RB2610",
+          side: "LONG",
+          offset: "OPEN",
+          lots: 20, // Exceeds maxSingleOrderLots=10
+          price: 3460,
+          status: "WORKING",
+          source: "限价条件挂单",
+          commission: 0,
+          orderType: "LIMIT",
+        },
+      ],
+      { RB2610: 3445, SC2611: 560 },
+      rules,
+      "10:01:00"
+    );
+
+    // ORD-9001 filled with SL/TP, ORD-9002 remains WORKING, ORD-9003 rejected
+    expect(match.positions).toHaveLength(1);
+    expect(match.positions[0].symbol).toBe("RB2610");
+    expect(match.positions[0].stopLossPrice).toBe(3381);
+    expect(match.positions[0].takeProfitPrice).toBe(3588);
+    expect(match.orders.find((o) => o.id === "ORD-9001")?.status).toBe("FILLED");
+    expect(match.orders.find((o) => o.id === "ORD-9002")?.status).toBe("WORKING");
+    expect(match.orders.find((o) => o.id === "ORD-9003")?.status).toBe("REJECTED");
+    expect(match.commissionPaid).toBeGreaterThan(0);
   });
 });

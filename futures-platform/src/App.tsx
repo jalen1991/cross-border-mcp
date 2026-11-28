@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Activity,
   BarChart3,
+  Bookmark,
   Cpu,
   Download,
   Layers,
@@ -11,6 +12,7 @@ import {
   Sliders,
   Sparkles,
   TrendingUp,
+  Upload,
 } from "lucide-react";
 import { CandlestickChart } from "./components/CandlestickChart";
 import { EquityDrawdownChart } from "./components/EquityDrawdownChart";
@@ -19,6 +21,7 @@ import { OptimizationHeatmap } from "./components/OptimizationHeatmap";
 import { PortfolioLab } from "./components/PortfolioLab";
 import { RobustnessPanel } from "./components/RobustnessPanel";
 import { StrategyLeaderboard } from "./components/StrategyLeaderboard";
+import { WalkForwardPanel } from "./components/WalkForwardPanel";
 import { FUTURES_CONTRACTS, getContractBySymbol, roundToTick } from "./data/contracts";
 import { generateMarketCandles } from "./data/marketGenerator";
 import {
@@ -29,6 +32,7 @@ import {
   runParameterOptimization,
   runRobustnessStressTest,
 } from "./engine/backtester";
+import { exportCandlesToCsv, parseHistoricalCsv } from "./engine/csvImporter";
 import { runPortfolioBacktest } from "./engine/portfolio";
 import {
   computeAccountSummary,
@@ -36,6 +40,7 @@ import {
   createInitialSeedPositions,
   evaluateTickRiskEvents,
   markPositionsToMarket,
+  matchWorkingLimitOrders,
   validateNewOrder,
 } from "./engine/riskSimulator";
 import {
@@ -43,8 +48,10 @@ import {
   getStrategyDefinition,
   STRATEGY_DEFINITIONS,
 } from "./engine/strategies";
+import { runWalkForwardValidation } from "./engine/walkForward";
 import {
   BacktestConfig,
+  Candle,
   LiveEquityPoint,
   LiveOrder,
   LivePosition,
@@ -52,6 +59,7 @@ import {
   PositionSide,
   RiskRuleConfig,
   StrategyId,
+  StrategyPreset,
   Timeframe,
 } from "./types/futures";
 import { formatCurrency, formatPct, formatPrice, formatSignedCurrency } from "./utils/format";
@@ -59,6 +67,18 @@ import { formatCurrency, formatPct, formatPrice, formatSignedCurrency } from "./
 type WorkspaceTab = "studio" | "optimizer" | "portfolio" | "live" | "contracts";
 
 const PAPER_STORAGE_KEY = "alphaquant_futures_paper_v2";
+const PRESETS_STORAGE_KEY = "alphaquant_futures_presets_v1";
+
+function loadStrategyPresets(): StrategyPreset[] {
+  try {
+    const raw = window.localStorage.getItem(PRESETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as StrategyPreset[]) : [];
+  } catch {
+    return [];
+  }
+}
 
 interface PersistedPaperState {
   cashBalance: number;
@@ -125,6 +145,94 @@ export const App: React.FC = () => {
   const [trailingAtrMult, setTrailingAtrMult] = useState<number>(3);
   const [barCount, setBarCount] = useState<number>(360);
 
+  // Real Historical CSV Data Import per Contract
+  const [customCandlesBySymbol, setCustomCandlesBySymbol] = useState<Record<string, Candle[]>>({});
+  const [csvFeedback, setCsvFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const csvFileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeCustomCandles = customCandlesBySymbol[symbol];
+
+  // Saved Strategy Presets Library
+  const [presets, setPresets] = useState<StrategyPreset[]>(() => loadStrategyPresets());
+  const [presetNameInput, setPresetNameInput] = useState<string>("");
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PRESETS_STORAGE_KEY, JSON.stringify(presets));
+    } catch {
+      // ignore storage errors
+    }
+  }, [presets]);
+
+  const handleSavePreset = () => {
+    const def = getStrategyDefinition(strategyId);
+    const name =
+      presetNameInput.trim() || `${symbol} · ${def.name.split(" ")[0]} (${timeframe})`;
+    const next: StrategyPreset = {
+      id: `PRE-${Date.now().toString().slice(-5)}`,
+      name,
+      createdAt: new Date().toISOString().slice(0, 16).replace("T", " "),
+      symbol,
+      timeframe,
+      strategyId,
+      params: { ...strategyParams },
+      positionSizingMode,
+      fixedLots,
+      riskPctPerTrade,
+      slippageTicks,
+      stopLossPct,
+      takeProfitPct,
+      trailingAtrMult,
+    };
+    setPresets((prev) => [next, ...prev].slice(0, 12));
+    setPresetNameInput("");
+  };
+
+  const handleLoadPreset = (preset: StrategyPreset) => {
+    setSymbol(preset.symbol);
+    setTimeframe(preset.timeframe);
+    setStrategyId(preset.strategyId);
+    setStrategyParams({ ...preset.params });
+    setPositionSizingMode(preset.positionSizingMode);
+    setFixedLots(preset.fixedLots);
+    setRiskPctPerTrade(preset.riskPctPerTrade);
+    setSlippageTicks(preset.slippageTicks);
+    setStopLossPct(preset.stopLossPct);
+    setTakeProfitPct(preset.takeProfitPct);
+    setTrailingAtrMult(preset.trailingAtrMult);
+  };
+
+  const handleImportCsvFile = (file: File) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === "string" ? reader.result : "";
+      const contract = getContractBySymbol(symbol);
+      const parsed = parseHistoricalCsv(text, contract);
+      if (!parsed.ok) {
+        setCsvFeedback({ ok: false, text: parsed.error ?? "CSV 解析失败" });
+        return;
+      }
+      setCustomCandlesBySymbol((prev) => ({ ...prev, [symbol]: parsed.candles }));
+      setCsvFeedback({
+        ok: true,
+        text: `已载入 ${file.name} (${parsed.candles.length} 根K线${
+          parsed.skippedRows > 0 ? `，跳过 ${parsed.skippedRows} 行无效数据` : ""
+        })`,
+      });
+    };
+    reader.readAsText(file);
+  };
+
+  const handleDownloadSampleCsv = () => {
+    const csv = exportCandlesToCsv(backtestResult.candles);
+    const blob = new Blob(["\uFEFF" + csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${symbol}_${timeframe}_sample_ohlcv.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleSelectStrategy = (nextId: StrategyId) => {
     setStrategyId(nextId);
     setStrategyParams(getDefaultParams(nextId));
@@ -144,7 +252,7 @@ export const App: React.FC = () => {
       stopLossPct,
       takeProfitPct,
       trailingAtrMult,
-      barCount,
+      barCount: activeCustomCandles ? activeCustomCandles.length : barCount,
     }),
     [
       symbol,
@@ -160,21 +268,33 @@ export const App: React.FC = () => {
       takeProfitPct,
       trailingAtrMult,
       barCount,
+      activeCustomCandles,
     ]
   );
 
-  const backtestResult = useMemo(() => runBacktest(backtestConfig), [backtestConfig]);
-  const strategyScores = useMemo(() => compareStrategies(backtestConfig), [backtestConfig]);
+  const backtestResult = useMemo(
+    () => runBacktest(backtestConfig, activeCustomCandles),
+    [backtestConfig, activeCustomCandles]
+  );
+  const strategyScores = useMemo(
+    () => compareStrategies(backtestConfig, activeCustomCandles),
+    [backtestConfig, activeCustomCandles]
+  );
 
   const optimizationResult = useMemo(() => {
     if (activeTab !== "optimizer") return null;
-    return runParameterOptimization(backtestConfig, 6);
-  }, [activeTab, backtestConfig]);
+    return runParameterOptimization(backtestConfig, 6, activeCustomCandles);
+  }, [activeTab, backtestConfig, activeCustomCandles]);
 
   const robustnessResult = useMemo(() => {
     if (activeTab !== "optimizer") return null;
-    return runRobustnessStressTest(backtestConfig, 12);
-  }, [activeTab, backtestConfig]);
+    return runRobustnessStressTest(backtestConfig, 12, activeCustomCandles);
+  }, [activeTab, backtestConfig, activeCustomCandles]);
+
+  const walkForwardResult = useMemo(() => {
+    if (activeTab !== "optimizer") return null;
+    return runWalkForwardValidation(backtestConfig, 4, 4, activeCustomCandles);
+  }, [activeTab, backtestConfig, activeCustomCandles]);
 
   // Multi-Contract CTA Portfolio State
   const [portfolioSymbols, setPortfolioSymbols] = useState<string[]>([
@@ -288,6 +408,7 @@ export const App: React.FC = () => {
     cashBalance: liveCashBalance,
     realizedPnl: liveRealizedPnl,
     positions: livePositions,
+    orders: liveOrders,
     ordersCount: liveOrders.length,
     riskRules,
   });
@@ -296,6 +417,7 @@ export const App: React.FC = () => {
     cashBalance: liveCashBalance,
     realizedPnl: liveRealizedPnl,
     positions: livePositions,
+    orders: liveOrders,
     ordersCount: liveOrders.length,
     riskRules,
   };
@@ -334,18 +456,33 @@ export const App: React.FC = () => {
     }
 
     const tickTime = nowTimeStr();
-    const resolution = evaluateTickRiskEvents(
+
+    // Pass A: Match any WORKING limit orders against the new tick quotes
+    const limitMatch = matchWorkingLimitOrders(
       liveInitialBalance,
       st.cashBalance,
       st.realizedPnl,
       st.positions,
+      st.orders,
       nextQuotes,
       st.riskRules,
-      8000 + st.ordersCount + 1,
+      tickTime
+    );
+    const cashAfterLimits = st.cashBalance - limitMatch.commissionPaid;
+
+    // Pass B: Evaluate SL/TP auto-execution & forced margin liquidation
+    const resolution = evaluateTickRiskEvents(
+      liveInitialBalance,
+      cashAfterLimits,
+      st.realizedPnl,
+      limitMatch.positions,
+      nextQuotes,
+      st.riskRules,
+      8000 + limitMatch.orders.length + 1,
       tickTime
     );
 
-    const nextCash = st.cashBalance + resolution.netRealizedDelta;
+    const nextCash = cashAfterLimits + resolution.netRealizedDelta;
     const nextRealized = st.realizedPnl + resolution.netRealizedDelta;
     const nextSummary = computeAccountSummary(
       liveInitialBalance,
@@ -357,11 +494,18 @@ export const App: React.FC = () => {
 
     setLiveQuotes(nextQuotes);
     setLivePositions(resolution.positions);
-    if (resolution.closedOrders.length > 0) {
+    if (limitMatch.commissionPaid > 0 || resolution.closedOrders.length > 0) {
       setLiveCashBalance(nextCash);
+    }
+    if (resolution.closedOrders.length > 0) {
       setLiveRealizedPnl(nextRealized);
-      setLiveOrders((prev) => [...resolution.closedOrders, ...prev]);
-      setLastRiskAlert(resolution.alerts[resolution.alerts.length - 1]);
+    }
+    if (limitMatch.alerts.length > 0 || resolution.closedOrders.length > 0) {
+      setLiveOrders([...resolution.closedOrders, ...limitMatch.orders]);
+      const allAlerts = [...limitMatch.alerts, ...resolution.alerts];
+      if (allAlerts.length > 0) {
+        setLastRiskAlert(allAlerts[allAlerts.length - 1]);
+      }
     }
     setLiveEquityHistory((prev) => [
       ...prev.slice(-119),
@@ -387,15 +531,22 @@ export const App: React.FC = () => {
       lots: number,
       sourceLabel = "手工闪电报单",
       slPct = 0,
-      tpPct = 0
+      tpPct = 0,
+      orderType: "MARKET" | "LIMIT" = "MARKET",
+      limitPrice?: number
     ) => {
       const contract = getContractBySymbol(ordSymbol);
-      const execPrice = liveQuotes[ordSymbol] ?? contract.basePrice;
+      const marketQuote = liveQuotes[ordSymbol] ?? contract.basePrice;
+      const targetPrice =
+        orderType === "LIMIT" && limitPrice && limitPrice > 0
+          ? roundToTick(limitPrice, contract.tickSize)
+          : marketQuote;
+
       const check = validateNewOrder(
         ordSymbol,
         side,
         lots,
-        execPrice,
+        targetPrice,
         accountSummary,
         riskRules
       );
@@ -410,10 +561,11 @@ export const App: React.FC = () => {
             side,
             offset: "OPEN",
             lots,
-            price: execPrice,
+            price: targetPrice,
             status: "REJECTED",
             source: sourceLabel,
             commission: 0,
+            orderType,
             note: check.reason,
           },
           ...prev,
@@ -422,6 +574,38 @@ export const App: React.FC = () => {
       }
 
       setLastRejectReason(null);
+
+      // If LIMIT order is not yet marketable at current quote, enqueue as WORKING
+      const isMarketable =
+        orderType === "MARKET" ||
+        (side === "LONG" ? marketQuote <= targetPrice : marketQuote >= targetPrice);
+      if (!isMarketable) {
+        setLiveOrders((prev) => [
+          {
+            id: `ORD-${8000 + prev.length + 1}`,
+            time: nowTimeStr(),
+            symbol: ordSymbol,
+            side,
+            offset: "OPEN",
+            lots,
+            price: targetPrice,
+            status: "WORKING",
+            source: "限价条件挂单",
+            commission: 0,
+            orderType: "LIMIT",
+            stopLossPct: slPct,
+            takeProfitPct: tpPct,
+            note: `等待行情${side === "LONG" ? "≤" : "≥"}${targetPrice}`,
+          },
+          ...prev,
+        ]);
+        setLastRiskAlert(
+          `已挂出限价委托：${ordSymbol} ${side === "LONG" ? "买开" : "卖开"} ${lots} 手 @ ${targetPrice}`
+        );
+        return;
+      }
+
+      const execPrice = orderType === "LIMIT" ? targetPrice : marketQuote;
       const comm = calcCommission(contract, execPrice, lots);
       setLiveCashBalance((b) => b - comm);
       const { stopLossPrice, takeProfitPrice } = computeStopTakePrices(
@@ -590,6 +774,37 @@ export const App: React.FC = () => {
     handleClosePosition,
   ]);
 
+  const handleCancelOrder = useCallback((orderId: string) => {
+    setLiveOrders((prev) =>
+      prev.map((ord) =>
+        ord.id === orderId && ord.status === "WORKING"
+          ? { ...ord, status: "CANCELED", note: "手工撤单" }
+          : ord
+      )
+    );
+    setLastRiskAlert(`已撤销挂单委托 ${orderId}`);
+  }, []);
+
+  const handleUpdatePositionSlTp = useCallback(
+    (posId: string, stopLossPrice: number | null, takeProfitPrice: number | null) => {
+      setLivePositions((prev) =>
+        prev.map((pos) => {
+          if (pos.id !== posId) return pos;
+          const c = getContractBySymbol(pos.symbol);
+          return {
+            ...pos,
+            stopLossPrice:
+              stopLossPrice !== null ? roundToTick(stopLossPrice, c.tickSize) : null,
+            takeProfitPrice:
+              takeProfitPrice !== null ? roundToTick(takeProfitPrice, c.tickSize) : null,
+          };
+        })
+      );
+      setLastRiskAlert(`已更新持仓 ${posId} 的止损/止盈保护价`);
+    },
+    []
+  );
+
   const handleResetPaperAccount = () => {
     try {
       window.localStorage.removeItem(PAPER_STORAGE_KEY);
@@ -723,8 +938,16 @@ export const App: React.FC = () => {
                 <h1 className="text-base font-bold tracking-tight text-white">
                   AlphaQuant Futures
                 </h1>
-                <span className="px-2 py-0.5 text-[10px] font-medium rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                  仿真行情数据 (Sample Market Feed)
+                <span
+                  className={`px-2 py-0.5 text-[10px] font-medium rounded-full border ${
+                    activeCustomCandles
+                      ? "bg-cyan-500/15 text-cyan-300 border-cyan-500/40"
+                      : "bg-amber-500/15 text-amber-300 border-amber-500/30"
+                  }`}
+                >
+                  {activeCustomCandles
+                    ? `自定义历史数据 (CSV · ${activeCustomCandles.length} 根)`
+                    : "仿真行情数据 (Sample Market Feed)"}
                 </span>
               </div>
               <p className="text-[11px] text-slate-400">
@@ -908,6 +1131,69 @@ export const App: React.FC = () => {
                         <option value={500}>500 根</option>
                       </select>
                     </div>
+                  </div>
+
+                  {/* Real CSV Historical Data Import / Export */}
+                  <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">真实行情数据 (CSV)</span>
+                      {activeCustomCandles && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCustomCandlesBySymbol((prev) => {
+                              const next = { ...prev };
+                              delete next[symbol];
+                              return next;
+                            });
+                            setCsvFeedback(null);
+                          }}
+                          className="text-[11px] text-amber-300 hover:text-amber-200"
+                        >
+                          切回仿真行情
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      ref={csvFileInputRef}
+                      type="file"
+                      accept=".csv,.txt"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) handleImportCsvFile(file);
+                        e.target.value = "";
+                      }}
+                    />
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => csvFileInputRef.current?.click()}
+                        className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center gap-1 transition"
+                      >
+                        <Upload className="w-3 h-3 text-cyan-400" />
+                        导入真实CSV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDownloadSampleCsv}
+                        className="py-1.5 px-2 rounded-lg bg-slate-800/70 hover:bg-slate-700 text-slate-300 flex items-center justify-center gap-1 transition"
+                      >
+                        <Download className="w-3 h-3 text-slate-400" />
+                        导出样例CSV
+                      </button>
+                    </div>
+                    {csvFeedback && (
+                      <div
+                        className={`text-[11px] px-2 py-1 rounded border ${
+                          csvFeedback.ok
+                            ? "bg-cyan-950/60 border-cyan-500/40 text-cyan-200"
+                            : "bg-rose-950/60 border-rose-500/40 text-rose-200"
+                        }`}
+                      >
+                        {csvFeedback.text}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>
@@ -1149,6 +1435,74 @@ export const App: React.FC = () => {
                     部署模拟实盘
                   </button>
                 </div>
+              </div>
+
+              {/* Saved Strategy Presets Library */}
+              <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4 flex flex-col gap-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                    <Bookmark className="w-4 h-4 text-indigo-400" />
+                    策略参数方案库
+                  </div>
+                  <span className="text-[11px] font-mono text-slate-500">
+                    {presets.length} 个方案
+                  </span>
+                </div>
+                <div className="flex gap-1.5 text-xs">
+                  <input
+                    type="text"
+                    placeholder="输入方案名（可选）"
+                    value={presetNameInput}
+                    onChange={(e) => setPresetNameInput(e.target.value)}
+                    className="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-100 focus:outline-none focus:border-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSavePreset}
+                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium shrink-0 transition"
+                  >
+                    保存方案
+                  </button>
+                </div>
+                {presets.length === 0 ? (
+                  <p className="text-[11px] text-slate-500">
+                    调出理想参数后点“保存方案”，切换品种或刷新页面后可一键载入。
+                  </p>
+                ) : (
+                  <div className="space-y-1.5 max-h-44 overflow-y-auto">
+                    {presets.map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-950/80 border border-slate-800 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-slate-200 font-medium truncate">{p.name}</div>
+                          <div className="text-[10px] font-mono text-slate-500">
+                            {p.symbol} · {p.timeframe} · 止损{p.stopLossPct}% / 跟踪{p.trailingAtrMult}×
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleLoadPreset(p)}
+                            className="px-2 py-1 rounded bg-slate-800 hover:bg-indigo-600 text-slate-200 text-[11px] transition"
+                          >
+                            载入
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPresets((prev) => prev.filter((item) => item.id !== p.id))
+                            }
+                            className="px-1.5 py-1 rounded bg-slate-800/70 hover:bg-rose-600/40 text-slate-400 hover:text-rose-200 text-[11px] transition"
+                          >
+                            删
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </aside>
 
@@ -1483,6 +1837,13 @@ export const App: React.FC = () => {
                 currentSlippageTicks={slippageTicks}
               />
             )}
+
+            {walkForwardResult && (
+              <WalkForwardPanel
+                result={walkForwardResult}
+                initialCapital={initialCapital}
+              />
+            )}
           </div>
         )}
 
@@ -1519,9 +1880,20 @@ export const App: React.FC = () => {
             onToggleAutoBot={() => setAutoBotEnabled((v) => !v)}
             onChangeAutoBotLots={setAutoBotLots}
             onStepMarketTick={stepMarketTick}
-            onSubmitManualOrder={(sym, side, lots, slPct, tpPct) =>
-              handleSubmitOrder(sym, side, lots, "手工闪电报单", slPct, tpPct)
+            onSubmitManualOrder={(sym, side, lots, slPct, tpPct, orderType, limitPrice) =>
+              handleSubmitOrder(
+                sym,
+                side,
+                lots,
+                orderType === "LIMIT" ? "限价条件挂单" : "手工闪电报单",
+                slPct,
+                tpPct,
+                orderType,
+                limitPrice
+              )
             }
+            onCancelOrder={handleCancelOrder}
+            onUpdatePositionSlTp={handleUpdatePositionSlTp}
             onClosePosition={(posId) => handleClosePosition(posId, "手工市价平仓")}
             onCloseAllPositions={handleCloseAllPositions}
             onResetAccount={handleResetPaperAccount}

@@ -295,6 +295,155 @@ export function evaluateTickRiskEvents(
   };
 }
 
+export interface LimitOrderMatchResult {
+  positions: LivePosition[];
+  orders: LiveOrder[];
+  commissionPaid: number;
+  alerts: string[];
+}
+
+/**
+ * Checks WORKING limit orders against the latest tick quotes:
+ * - BUY LIMIT (LONG) triggers when quote <= order.price
+ * - SELL LIMIT (SHORT) triggers when quote >= order.price
+ * Triggered orders pass pre-trade risk validation before filling into positions.
+ */
+export function matchWorkingLimitOrders(
+  initialBalance: number,
+  cashBalance: number,
+  realizedPnl: number,
+  positions: LivePosition[],
+  orders: LiveOrder[],
+  quotes: Record<string, number>,
+  riskRules: RiskRuleConfig,
+  timeStr: string
+): LimitOrderMatchResult {
+  let cash = cashBalance;
+  let commissionPaid = 0;
+  let activePositions = markPositionsToMarket(positions, quotes);
+  const alerts: string[] = [];
+
+  const updatedOrders = orders.map((ord) => {
+    if (ord.status !== "WORKING" || ord.offset !== "OPEN") return ord;
+    const quote = quotes[ord.symbol];
+    if (quote === undefined) return ord;
+
+    const triggered =
+      (ord.side === "LONG" && quote <= ord.price) ||
+      (ord.side === "SHORT" && quote >= ord.price);
+    if (!triggered) return ord;
+
+    const summary = computeAccountSummary(
+      initialBalance,
+      cash,
+      realizedPnl,
+      activePositions,
+      riskRules
+    );
+    const check = validateNewOrder(
+      ord.symbol,
+      ord.side,
+      ord.lots,
+      ord.price,
+      summary,
+      riskRules
+    );
+    if (!check.allowed) {
+      const msg = `限价挂单 ${ord.id} (${ord.symbol}) 触价但风控拒单：${check.reason}`;
+      alerts.push(msg);
+      return {
+        ...ord,
+        time: timeStr,
+        status: "REJECTED" as const,
+        note: check.reason,
+      };
+    }
+
+    const contract = getContractBySymbol(ord.symbol);
+    const execPrice = roundToTick(ord.price, contract.tickSize);
+    const comm = calcCommission(contract, execPrice, ord.lots);
+    cash -= comm;
+    commissionPaid += comm;
+
+    const slPct = ord.stopLossPct ?? 0;
+    const tpPct = ord.takeProfitPct ?? 0;
+    const existingIdx = activePositions.findIndex(
+      (p) => p.symbol === ord.symbol && p.side === ord.side
+    );
+    if (existingIdx >= 0) {
+      const existing = activePositions[existingIdx];
+      const totalLots = existing.lots + ord.lots;
+      const roundedAvg = roundToTick(
+        (existing.avgEntryPrice * existing.lots + execPrice * ord.lots) / totalLots,
+        contract.tickSize
+      );
+      const mergedSlTp =
+        slPct > 0 || tpPct > 0
+          ? computeStopTakePrices(ord.symbol, ord.side, roundedAvg, slPct, tpPct)
+          : {
+              stopLossPrice: existing.stopLossPrice,
+              takeProfitPrice: existing.takeProfitPrice,
+            };
+      const clone = [...activePositions];
+      clone[existingIdx] = {
+        ...existing,
+        lots: totalLots,
+        avgEntryPrice: roundedAvg,
+        stopLossPrice: mergedSlTp.stopLossPrice,
+        takeProfitPrice: mergedSlTp.takeProfitPrice,
+      };
+      activePositions = markPositionsToMarket(clone, quotes);
+    } else {
+      const { stopLossPrice, takeProfitPrice } = computeStopTakePrices(
+        ord.symbol,
+        ord.side,
+        execPrice,
+        slPct,
+        tpPct
+      );
+      const newPos: LivePosition = {
+        id: `POS-${ord.id.replace(/\D/g, "") || Date.now().toString().slice(-4)}`,
+        symbol: ord.symbol,
+        name: contract.name,
+        side: ord.side,
+        lots: ord.lots,
+        avgEntryPrice: execPrice,
+        lastPrice: quote,
+        multiplier: contract.multiplier,
+        marginUsed: calcRequiredMargin(contract, quote, ord.lots),
+        unrealizedPnl: 0,
+        returnOnMarginPct: 0,
+        stopLossPrice,
+        takeProfitPrice,
+        strategyTag: ord.source,
+        openedAt: timeStr,
+      };
+      activePositions = markPositionsToMarket([newPos, ...activePositions], quotes);
+    }
+
+    const msg = `限价挂单 ${ord.id} 已触价成交：${ord.symbol} ${
+      ord.side === "LONG" ? "买开" : "卖开"
+    } ${ord.lots} 手 @ ${execPrice}`;
+    alerts.push(msg);
+
+    return {
+      ...ord,
+      time: timeStr,
+      price: execPrice,
+      status: "FILLED" as const,
+      commission: comm,
+      note: `限价触价成交 (行情 ${quote})`,
+    };
+  });
+
+  return {
+    positions: activePositions,
+    orders: updatedOrders,
+    commissionPaid,
+    alerts,
+  };
+}
+
 export function createInitialSeedPositions(quotes: Record<string, number>): {
   positions: LivePosition[];
   orders: LiveOrder[];

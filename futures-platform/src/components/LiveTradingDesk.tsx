@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { FUTURES_CONTRACTS, getContractBySymbol } from "../data/contracts";
 import { calcCommission, calcRequiredMargin } from "../engine/backtester";
 import { AccountSummary, computeStopTakePrices } from "../engine/riskSimulator";
@@ -31,7 +31,15 @@ interface LiveTradingDeskProps {
     side: PositionSide,
     lots: number,
     stopLossPct: number,
-    takeProfitPct: number
+    takeProfitPct: number,
+    orderType: "MARKET" | "LIMIT",
+    limitPrice?: number
+  ) => void;
+  onCancelOrder: (orderId: string) => void;
+  onUpdatePositionSlTp: (
+    posId: string,
+    stopLossPrice: number | null,
+    takeProfitPrice: number | null
   ) => void;
   onClosePosition: (posId: string) => void;
   onCloseAllPositions: () => void;
@@ -55,26 +63,51 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
   onChangeAutoBotLots,
   onStepMarketTick,
   onSubmitManualOrder,
+  onCancelOrder,
+  onUpdatePositionSlTp,
   onClosePosition,
   onCloseAllPositions,
   onResetAccount,
   onUpdateRiskRules,
 }) => {
   const [orderSymbol, setOrderSymbol] = useState<string>("RB2610");
+  const [orderType, setOrderType] = useState<"MARKET" | "LIMIT">("MARKET");
   const [orderLots, setOrderLots] = useState<number>(2);
+  const [limitPriceInput, setLimitPriceInput] = useState<string>("");
   const [orderSlPct, setOrderSlPct] = useState<number>(2.0);
   const [orderTpPct, setOrderTpPct] = useState<number>(4.5);
 
+  // Inline SL/TP editor state for an open position
+  const [editingPosId, setEditingPosId] = useState<string | null>(null);
+  const [editSlVal, setEditSlVal] = useState<string>("");
+  const [editTpVal, setEditTpVal] = useState<string>("");
+
   const selectedContract = getContractBySymbol(orderSymbol);
   const currentQuote = quotes[orderSymbol] ?? selectedContract.basePrice;
-  const estMargin = calcRequiredMargin(selectedContract, currentQuote, orderLots);
-  const estComm = calcCommission(selectedContract, currentQuote, orderLots);
+
+  useEffect(() => {
+    setLimitPriceInput(formatPrice(currentQuote, selectedContract.tickSize));
+  }, [orderSymbol, selectedContract.tickSize]);
+
+  const parsedLimitPrice = Number(limitPriceInput);
+  const pricingRef =
+    orderType === "LIMIT" && Number.isFinite(parsedLimitPrice) && parsedLimitPrice > 0
+      ? parsedLimitPrice
+      : currentQuote;
+
+  const estMargin = calcRequiredMargin(selectedContract, pricingRef, orderLots);
+  const estComm = calcCommission(selectedContract, pricingRef, orderLots);
   const previewLongSlTp = computeStopTakePrices(
     orderSymbol,
     "LONG",
-    currentQuote,
+    pricingRef,
     orderSlPct,
     orderTpPct
+  );
+
+  const workingOrders = useMemo(
+    () => orders.filter((o) => o.status === "WORKING"),
+    [orders]
   );
 
   const riskBadgeClass =
@@ -106,8 +139,26 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
       .join(" ");
     const baseY = yFor(summary.initialBalance);
     const latest = pts[pts.length - 1];
-    return { w, h, line, baseY, minE, maxE, latest, first: pts[0] };
+    return { w, h, line, baseY, minE, maxE, latest };
   }, [equityHistory, summary.initialBalance]);
+
+  const beginEditSlTp = (pos: LivePosition) => {
+    const c = getContractBySymbol(pos.symbol);
+    setEditingPosId(pos.id);
+    setEditSlVal(pos.stopLossPrice !== null ? formatPrice(pos.stopLossPrice, c.tickSize) : "");
+    setEditTpVal(pos.takeProfitPrice !== null ? formatPrice(pos.takeProfitPrice, c.tickSize) : "");
+  };
+
+  const commitEditSlTp = (posId: string) => {
+    const slNum = editSlVal.trim() === "" ? null : Number(editSlVal);
+    const tpNum = editTpVal.trim() === "" ? null : Number(editTpVal);
+    onUpdatePositionSlTp(
+      posId,
+      slNum !== null && Number.isFinite(slNum) && slNum > 0 ? slNum : null,
+      tpNum !== null && Number.isFinite(tpNum) && tpNum > 0 ? tpNum : null
+    );
+    setEditingPosId(null);
+  };
 
   return (
     <div className="flex flex-col gap-5">
@@ -195,7 +246,9 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 min={1}
                 max={10}
                 value={autoBotLots}
-                onChange={(e) => onChangeAutoBotLots(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
+                onChange={(e) =>
+                  onChangeAutoBotLots(Math.max(1, Math.min(10, Number(e.target.value) || 1)))
+                }
                 className="w-10 bg-slate-950 border border-slate-700 rounded px-1 py-0.2 text-center text-slate-100"
               />
             </label>
@@ -233,7 +286,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
 
       {lastRiskAlert && (
         <div className="px-4 py-2.5 rounded-xl bg-amber-950/70 border border-amber-500/50 text-xs text-amber-200 flex items-center justify-between">
-          <span>盘中自动风控执行：{lastRiskAlert}</span>
+          <span>盘中撮合与风控回报：{lastRiskAlert}</span>
         </div>
       )}
 
@@ -244,6 +297,35 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-slate-100">模拟柜台闪电报单 (CTP仿真)</h3>
               <span className="text-[11px] font-mono text-indigo-400">自动保存会话</span>
+            </div>
+
+            {/* Market vs Limit Order Type Toggle */}
+            <div className="grid grid-cols-2 gap-1.5 bg-slate-950 p-1 rounded-lg border border-slate-800 text-xs">
+              <button
+                type="button"
+                onClick={() => setOrderType("MARKET")}
+                className={`py-1.5 rounded font-medium transition ${
+                  orderType === "MARKET"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                市价对手价
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOrderType("LIMIT");
+                  setLimitPriceInput(formatPrice(currentQuote, selectedContract.tickSize));
+                }}
+                className={`py-1.5 rounded font-medium transition ${
+                  orderType === "LIMIT"
+                    ? "bg-indigo-600 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                限价条件挂单
+              </button>
             </div>
 
             <div className="grid grid-cols-2 gap-3 text-xs">
@@ -273,6 +355,35 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 />
               </div>
             </div>
+
+            {orderType === "LIMIT" && (
+              <div className="text-xs">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-slate-400">
+                    委托限价 ({selectedContract.unit})
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLimitPriceInput(formatPrice(currentQuote, selectedContract.tickSize))
+                    }
+                    className="text-[11px] text-indigo-400 hover:text-indigo-300"
+                  >
+                    填入现价 {formatPrice(currentQuote, selectedContract.tickSize)}
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  step={selectedContract.tickSize}
+                  value={limitPriceInput}
+                  onChange={(e) => setLimitPriceInput(e.target.value)}
+                  className="w-full bg-slate-950 border border-indigo-500/50 rounded-lg px-2.5 py-2 font-mono text-slate-100 focus:outline-none focus:border-indigo-400"
+                />
+                <div className="text-[10px] text-slate-500 mt-1">
+                  买多限价在行情 ≤ 委托价时成交；卖空限价在行情 ≥ 委托价时成交。
+                </div>
+              </div>
+            )}
 
             {/* Protective SL/TP inputs */}
             <div className="grid grid-cols-2 gap-3 text-xs">
@@ -347,20 +458,36 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               <button
                 type="button"
                 onClick={() =>
-                  onSubmitManualOrder(orderSymbol, "LONG", orderLots, orderSlPct, orderTpPct)
+                  onSubmitManualOrder(
+                    orderSymbol,
+                    "LONG",
+                    orderLots,
+                    orderSlPct,
+                    orderTpPct,
+                    orderType,
+                    orderType === "LIMIT" ? pricingRef : undefined
+                  )
                 }
                 className="py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs transition shadow"
               >
-                买入开多 (Buy Long)
+                {orderType === "LIMIT" ? "限价挂买多" : "买入开多 (Buy Long)"}
               </button>
               <button
                 type="button"
                 onClick={() =>
-                  onSubmitManualOrder(orderSymbol, "SHORT", orderLots, orderSlPct, orderTpPct)
+                  onSubmitManualOrder(
+                    orderSymbol,
+                    "SHORT",
+                    orderLots,
+                    orderSlPct,
+                    orderTpPct,
+                    orderType,
+                    orderType === "LIMIT" ? pricingRef : undefined
+                  )
                 }
                 className="py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs transition shadow"
               >
-                卖出开空 (Sell Short)
+                {orderType === "LIMIT" ? "限价挂卖空" : "卖出开空 (Sell Short)"}
               </button>
             </div>
           </div>
@@ -487,7 +614,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
           </div>
         </div>
 
-        {/* Right: Intraday Equity Sparkline, Active Positions & Order Blotter */}
+        {/* Right: Intraday Equity Sparkline, Working Orders, Active Positions & Order Blotter */}
         <div className="lg:col-span-8 flex flex-col gap-4">
           {sparkline && (
             <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-4">
@@ -526,6 +653,70 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   strokeWidth={2}
                 />
               </svg>
+            </div>
+          )}
+
+          {/* Working Limit Orders Queue */}
+          {workingOrders.length > 0 && (
+            <div className="bg-slate-900/90 border border-amber-500/40 rounded-xl p-4">
+              <div className="flex items-center justify-between mb-2.5">
+                <h3 className="text-sm font-semibold text-amber-200">
+                  当前挂单委托队列 ({workingOrders.length} 笔待触价撮合)
+                </h3>
+                <span className="text-[11px] text-slate-400">行情触及委托限价后自动执行</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left font-mono">
+                  <thead>
+                    <tr className="text-slate-400 border-b border-slate-800 font-sans">
+                      <th className="py-1.5 pr-2">委托号</th>
+                      <th className="py-1.5 px-2">合约</th>
+                      <th className="py-1.5 px-2">方向</th>
+                      <th className="py-1.5 px-2 text-right">手数</th>
+                      <th className="py-1.5 px-2 text-right">委托限价</th>
+                      <th className="py-1.5 px-2 text-right">最新价</th>
+                      <th className="py-1.5 pl-2 text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/60">
+                    {workingOrders.map((ord) => {
+                      const c = getContractBySymbol(ord.symbol);
+                      const lastQ = quotes[ord.symbol] ?? c.basePrice;
+                      return (
+                        <tr key={ord.id}>
+                          <td className="py-2 pr-2 text-slate-400">{ord.id}</td>
+                          <td className="py-2 px-2 text-slate-100 font-semibold">{ord.symbol}</td>
+                          <td className="py-2 px-2 font-sans">
+                            <span
+                              className={
+                                ord.side === "LONG" ? "text-rose-400" : "text-emerald-400"
+                              }
+                            >
+                              {ord.side === "LONG" ? "限价买多" : "限价卖空"}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2 text-right text-slate-200">{ord.lots}</td>
+                          <td className="py-2 px-2 text-right text-amber-300 font-semibold">
+                            {formatPrice(ord.price, c.tickSize)}
+                          </td>
+                          <td className="py-2 px-2 text-right text-slate-300">
+                            {formatPrice(lastQ, c.tickSize)}
+                          </td>
+                          <td className="py-2 pl-2 text-right font-sans">
+                            <button
+                              type="button"
+                              onClick={() => onCancelOrder(ord.id)}
+                              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-rose-600/30 text-rose-300 text-xs transition"
+                            >
+                              撤单
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 
@@ -570,6 +761,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   ) : (
                     positions.map((pos) => {
                       const c = getContractBySymbol(pos.symbol);
+                      const isEditing = editingPosId === pos.id;
                       return (
                         <tr key={pos.id} className="hover:bg-slate-800/40">
                           <td className="py-2.5 pr-2">
@@ -597,17 +789,40 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                             {formatPrice(pos.lastPrice, c.tickSize)}
                           </td>
                           <td className="py-2.5 px-2 text-right text-[11px]">
-                            <span className="text-emerald-400">
-                              {pos.stopLossPrice !== null
-                                ? formatPrice(pos.stopLossPrice, c.tickSize)
-                                : "--"}
-                            </span>
-                            <span className="text-slate-600 mx-1">/</span>
-                            <span className="text-rose-400">
-                              {pos.takeProfitPrice !== null
-                                ? formatPrice(pos.takeProfitPrice, c.tickSize)
-                                : "--"}
-                            </span>
+                            {isEditing ? (
+                              <div className="flex items-center justify-end gap-1">
+                                <input
+                                  type="number"
+                                  step={c.tickSize}
+                                  placeholder="止损"
+                                  value={editSlVal}
+                                  onChange={(e) => setEditSlVal(e.target.value)}
+                                  className="w-16 bg-slate-950 border border-emerald-500/60 rounded px-1 py-0.5 text-right text-emerald-300"
+                                />
+                                <input
+                                  type="number"
+                                  step={c.tickSize}
+                                  placeholder="止盈"
+                                  value={editTpVal}
+                                  onChange={(e) => setEditTpVal(e.target.value)}
+                                  className="w-16 bg-slate-950 border border-rose-500/60 rounded px-1 py-0.5 text-right text-rose-300"
+                                />
+                              </div>
+                            ) : (
+                              <>
+                                <span className="text-emerald-400">
+                                  {pos.stopLossPrice !== null
+                                    ? formatPrice(pos.stopLossPrice, c.tickSize)
+                                    : "--"}
+                                </span>
+                                <span className="text-slate-600 mx-1">/</span>
+                                <span className="text-rose-400">
+                                  {pos.takeProfitPrice !== null
+                                    ? formatPrice(pos.takeProfitPrice, c.tickSize)
+                                    : "--"}
+                                </span>
+                              </>
+                            )}
                           </td>
                           <td className="py-2.5 px-2 text-right text-sky-400">
                             {formatCurrency(pos.marginUsed)}
@@ -620,14 +835,44 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                             {formatSignedCurrency(pos.unrealizedPnl)} (
                             {formatPct(pos.returnOnMarginPct, 1)})
                           </td>
-                          <td className="py-2.5 pl-2 text-right">
-                            <button
-                              type="button"
-                              onClick={() => onClosePosition(pos.id)}
-                              className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 font-sans text-xs transition"
-                            >
-                              市价平仓
-                            </button>
+                          <td className="py-2.5 pl-2 text-right font-sans">
+                            <div className="flex items-center justify-end gap-1">
+                              {isEditing ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => commitEditSlTp(pos.id)}
+                                    className="px-2 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-xs transition"
+                                  >
+                                    保存
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingPosId(null)}
+                                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs transition"
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => beginEditSlTp(pos)}
+                                    className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-indigo-300 text-xs transition"
+                                  >
+                                    改止损
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onClosePosition(pos.id)}
+                                    className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs transition"
+                                  >
+                                    平仓
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -650,7 +895,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                     <th className="py-2 px-2">合约</th>
                     <th className="py-2 px-2">开平方向</th>
                     <th className="py-2 px-2 text-right">手数</th>
-                    <th className="py-2 px-2 text-right">成交价</th>
+                    <th className="py-2 px-2 text-right">成交/委托价</th>
                     <th className="py-2 px-2">状态</th>
                     <th className="py-2 pl-2">来源 / 备注</th>
                   </tr>
@@ -687,14 +932,18 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                               ? "bg-emerald-500/20 text-emerald-300"
                               : ord.status === "REJECTED"
                                 ? "bg-rose-500/20 text-rose-300"
-                                : "bg-amber-500/20 text-amber-300"
+                                : ord.status === "CANCELED"
+                                  ? "bg-slate-700/60 text-slate-300"
+                                  : "bg-amber-500/20 text-amber-300"
                           }`}
                         >
                           {ord.status === "FILLED"
                             ? "已成交"
                             : ord.status === "REJECTED"
                               ? "风控拒单"
-                              : "挂单中"}
+                              : ord.status === "CANCELED"
+                                ? "已撤单"
+                                : "挂单中"}
                         </span>
                       </td>
                       <td className="py-2 pl-2 font-sans text-slate-400">

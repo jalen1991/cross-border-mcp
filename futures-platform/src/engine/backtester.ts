@@ -70,12 +70,14 @@ function determineLots(
 
 export function runBacktest(
   config: BacktestConfig,
-  providedCandles?: Candle[]
+  providedCandles?: Candle[],
+  tradeStartIndex = 0
 ): BacktestResult {
   const contract = getContractBySymbol(config.symbol);
   const candles =
     providedCandles ?? generateMarketCandles(contract, config.timeframe, config.barCount);
   const n = candles.length;
+  const activeStart = Math.max(0, Math.min(n - 2, Math.floor(tradeStartIndex)));
 
   const { desiredPosition, reasons, indicators } = evaluateStrategySignals(
     config.strategyId,
@@ -220,7 +222,7 @@ export function runBacktest(
     });
   };
 
-  for (let i = 0; i < n; i++) {
+  for (let i = activeStart; i < n; i++) {
     const bar = candles[i];
 
     // 1. Fill the prior bar's signal at this bar's open, before the bar's range exists.
@@ -362,7 +364,8 @@ export function runBacktest(
   const totalReturnPct = (netProfit / config.initialCapital) * 100;
 
   const barsPerYear = getBarsPerYear(config.timeframe);
-  const years = Math.max(n / barsPerYear, 1 / 52);
+  const activeBars = Math.max(1, equityCurve.length);
+  const years = Math.max(activeBars / barsPerYear, 1 / 52);
   const annualizedReturnPct =
     finalEquity > 0
       ? (Math.pow(finalEquity / config.initialCapital, 1 / years) - 1) * 100
@@ -552,14 +555,16 @@ function summarizeWindow(
 
 export function runParameterOptimization(
   baseConfig: BacktestConfig,
-  stepsPerAxis = 6
+  stepsPerAxis = 6,
+  providedCandles?: Candle[]
 ): OptimizationGridResult {
   const def = getStrategyDefinition(baseConfig.strategyId);
   const pX = def.params[0];
   const pY = def.params[1] ?? def.params[0];
 
   const contract = getContractBySymbol(baseConfig.symbol);
-  const sharedCandles = generateMarketCandles(contract, baseConfig.timeframe, baseConfig.barCount);
+  const sharedCandles =
+    providedCandles ?? generateMarketCandles(contract, baseConfig.timeframe, baseConfig.barCount);
 
   const buildAxisValues = (min: number, max: number, step: number, count: number): number[] => {
     const vals: number[] = [];
@@ -648,9 +653,13 @@ export function runParameterOptimization(
   };
 }
 
-export function compareStrategies(baseConfig: BacktestConfig): StrategyScore[] {
+export function compareStrategies(
+  baseConfig: BacktestConfig,
+  providedCandles?: Candle[]
+): StrategyScore[] {
   const contract = getContractBySymbol(baseConfig.symbol);
-  const sharedCandles = generateMarketCandles(contract, baseConfig.timeframe, baseConfig.barCount);
+  const sharedCandles =
+    providedCandles ?? generateMarketCandles(contract, baseConfig.timeframe, baseConfig.barCount);
   return STRATEGY_DEFINITIONS.map((definition) => {
     const result = runBacktest(
       {
@@ -689,7 +698,8 @@ function medianOf(values: number[]): number {
 
 export function runRobustnessStressTest(
   baseConfig: BacktestConfig,
-  seedCount = 12
+  seedCount = 12,
+  providedCandles?: Candle[]
 ): RobustnessStressResult {
   const contract = getContractBySymbol(baseConfig.symbol);
   const count = Math.max(3, Math.round(seedCount));
@@ -714,7 +724,8 @@ export function runRobustnessStressTest(
   const medianFullReturnPct = medianOf(paths.map((p) => p.fullReturnPct));
   const worstMaxDrawdownPct = paths.reduce((maxDd, p) => Math.max(maxDd, p.maxDrawdownPct), 0);
 
-  const baseCandles = generateMarketCandles(contract, baseConfig.timeframe, baseConfig.barCount, 0);
+  const baseCandles =
+    providedCandles ?? generateMarketCandles(contract, baseConfig.timeframe, baseConfig.barCount, 0);
   const slippageCurve: SlippageSensitivityPoint[] = [0, 1, 2, 3, 4].map((ticks) => {
     const res = runBacktest({ ...baseConfig, slippageTicks: ticks }, baseCandles);
     return {

@@ -238,11 +238,14 @@ export interface LiveOrder {
   offset: "OPEN" | "CLOSE";
   lots: number;
   price: number;
-  status: "FILLED" | "WORKING" | "REJECTED";
+  status: "FILLED" | "WORKING" | "REJECTED" | "CANCELED";
   source: string;
   commission: number;
   realizedPnl?: number;
   note?: string;
+  orderType?: "MARKET" | "LIMIT";
+  stopLossPct?: number;
+  takeProfitPct?: number;
 }
 
 export interface RiskRuleConfig {
@@ -329,4 +332,52 @@ export interface RobustnessStressResult {
   medianFullReturnPct: number;
   worstMaxDrawdownPct: number;
   slippageCurve: SlippageSensitivityPoint[];
+}
+
+export interface WalkForwardFold {
+  foldIndex: number;
+  trainStartTime: string;
+  trainEndTime: string;
+  testStartTime: string;
+  testEndTime: string;
+  selectedParamX: number;
+  selectedParamY: number;
+  trainSharpe: number;
+  trainReturnPct: number;
+  testSharpe: number;
+  testReturnPct: number;
+  testMaxDrawdownPct: number;
+  testTrades: number;
+}
+
+export interface WalkForwardResult {
+  paramXKey: string;
+  paramXLabel: string;
+  paramYKey: string;
+  paramYLabel: string;
+  folds: WalkForwardFold[];
+  stitchedOosEquity: { timeStr: string; equity: number }[];
+  stitchedOosReturnPct: number;
+  stitchedOosSharpe: number;
+  stitchedOosMaxDrawdownPct: number;
+  baselineOosReturnPct: number;
+  efficiencyRatio: number; // 平均样本外夏普 / 平均样本内夏普
+  positiveFolds: number;
+}
+
+export interface StrategyPreset {
+  id: string;
+  name: string;
+  createdAt: string;
+  symbol: string;
+  timeframe: Timeframe;
+  strategyId: StrategyId;
+  params: Record<string, number>;
+  positionSizingMode: "FIXED_LOTS" | "RISK_PCT";
+  fixedLots: number;
+  riskPctPerTrade: number;
+  slippageTicks: number;
+  stopLossPct: number;
+  takeProfitPct: number;
+  trailingAtrMult: number;
 }
