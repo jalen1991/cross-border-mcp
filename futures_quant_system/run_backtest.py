@@ -14,7 +14,13 @@ def main() -> None:
     parser.add_argument("--contract", default="RB2705", help="合约代码 (RB2705/FG2705/SA2705/JM2705/I2705)")
     parser.add_argument("--csv", type=Path, help="K 线 CSV 路径；省略时仅运行 RB2705 内置样本")
     parser.add_argument("--capital", type=float, default=100000.0, help="初始资金（元）")
-    parser.add_argument("--risk-pct", type=float, default=1.5, help="单笔最大风险比例（%）")
+    parser.add_argument("--risk-pct", type=float, default=1.5, help="动态手数模式下的单笔最大风险比例（%）")
+    parser.add_argument("--fixed-lots", type=int, default=1, help="固定手数；0 表示改回按风险百分比计算")
+    parser.add_argument("--max-loss-rmb", type=float, default=500.0, help="固定手数时允许的单笔最大止损金额")
+    parser.add_argument("--stop-atr-mult", type=float, default=1.8, help="ATR 止损倍数")
+    parser.add_argument("--trailing-trigger-r", type=float, default=1.2, help="启动移动止盈所需的浮盈 R 倍数")
+    parser.add_argument("--rsi-threshold", type=float, default=60.0, help="反抽 RSI 阈值")
+    parser.add_argument("--no-daily-filter", action="store_true", help="关闭由小时线重采样的日线方向过滤")
     parser.add_argument("--direction", choices=["short_only", "both", "long_only"], default="short_only", help="交易方向")
     parser.add_argument("--out-csv", default="backtest_trades.csv", help="成交明细输出 CSV 路径")
     args = parser.parse_args()
@@ -25,8 +31,18 @@ def main() -> None:
             parser.error("内置样本仅适用于 RB2705，请用 --csv 指定对应合约的行情文件")
         args.csv = Path(__file__).resolve().parent / "data" / "sample_rb2705_1h.csv"
     bars = load_bars_from_csv(args.csv)
-    strategy = RallyShortStrategy(RallyShortParams(direction=args.direction))
-    risk_cfg = RiskConfig(risk_per_trade_pct=args.risk_pct / 100.0)
+    strategy = RallyShortStrategy(RallyShortParams(
+        direction=args.direction,
+        rsi_threshold=args.rsi_threshold,
+        use_daily_filter=not args.no_daily_filter,
+    ))
+    risk_cfg = RiskConfig(
+        risk_per_trade_pct=args.risk_pct / 100.0,
+        fixed_lots=None if args.fixed_lots <= 0 else args.fixed_lots,
+        max_loss_rmb=args.max_loss_rmb,
+        stop_atr_mult=args.stop_atr_mult,
+        trailing_trigger_r=args.trailing_trigger_r,
+    )
 
     engine = FuturesBacktester(spec, strategy, risk_cfg, initial_capital=args.capital)
     res = engine.run(bars)
@@ -34,7 +50,9 @@ def main() -> None:
 
     print(f"================ 回测绩效报告 ({spec.code} {spec.name}) ================")
     print(f"数据源       : {args.csv.name} ({len(bars)} 根 K 线，{bars[0].date} 至 {bars[-1].date})")
+    lots_text = "动态" if risk_cfg.fixed_lots is None else f"固定 {risk_cfg.fixed_lots} 手 / 止损上限 ¥{risk_cfg.max_loss_rmb:,.0f}"
     print(f"策略 / 方向  : {strategy.name} / {args.direction}")
+    print(f"仓位 / 跟踪  : {lots_text} | 止损 {risk_cfg.stop_atr_mult:.1f}×ATR | 跟踪门槛 {risk_cfg.trailing_trigger_r:.1f}R")
     print(f"初始 / 期末  : ¥{res.initial_capital:,.0f} -> ¥{res.final_equity:,.0f} ({res.total_return_pct:+.2f}%)")
     print(f"净盈亏       : ¥{res.net_pnl:+,.0f} (含手续费 ¥{res.total_fees:,.0f})")
     print(f"最大回撤     : -{res.max_drawdown_pct:.2f}% (¥{res.max_drawdown_amt:,.0f})")

@@ -62,24 +62,24 @@ def run_live(contract_code: str = "RB2705", kline_seconds: int = 3600, init_bala
                 cur_atr = max(spec.tick_size * 2, indicators["atr"][idx])
 
                 if pos is not None:
-                    if pos["side"] == "short":
-                        pos["best_price"] = min(pos["best_price"], last_bar.low)
-                        pos["stop_price"] = rm.update_trailing_stop("short", pos["stop_price"], pos["best_price"], cur_atr)
-                        if last_bar.high >= pos["stop_price"] or last_bar.low <= pos["tp_price"]:
-                            pnl = (pos["entry_price"] - last_bar.close) * spec.multiplier * pos["lots"]
-                            rm.record_trade_result(pnl)
-                            target_pos.set_target_volume(0)
-                            print(f"[平空] 价格={last_bar.close}, 估算盈亏={pnl:.1f}")
-                            pos = None
+                    stop_hit = last_bar.high >= pos["stop_price"] if pos["side"] == "short" else last_bar.low <= pos["stop_price"]
+                    tp_hit = last_bar.low <= pos["tp_price"] if pos["side"] == "short" else last_bar.high >= pos["tp_price"]
+                    if stop_hit or tp_hit:
+                        direction = -1 if pos["side"] == "short" else 1
+                        pnl = (last_bar.close - pos["entry_price"]) * direction * spec.multiplier * pos["lots"]
+                        rm.record_trade_result(pnl)
+                        target_pos.set_target_volume(0)
+                        print(f"[平仓] {pos['side']} 价格={last_bar.close}, 估算盈亏={pnl:.1f}, 原因={'止损优先' if stop_hit else '止盈'}")
+                        pos = None
                     else:
-                        pos["best_price"] = max(pos["best_price"], last_bar.high)
-                        pos["stop_price"] = rm.update_trailing_stop("long", pos["stop_price"], pos["best_price"], cur_atr)
-                        if last_bar.low <= pos["stop_price"] or last_bar.high >= pos["tp_price"]:
-                            pnl = (last_bar.close - pos["entry_price"]) * spec.multiplier * pos["lots"]
-                            rm.record_trade_result(pnl)
-                            target_pos.set_target_volume(0)
-                            print(f"[平多] 价格={last_bar.close}, 估算盈亏={pnl:.1f}")
-                            pos = None
+                        if pos["side"] == "short":
+                            pos["best_price"] = min(pos["best_price"], last_bar.low)
+                        else:
+                            pos["best_price"] = max(pos["best_price"], last_bar.high)
+                        pos["stop_price"] = rm.update_trailing_stop(
+                            pos["side"], pos["stop_price"], pos["best_price"], cur_atr,
+                            pos["entry_price"], pos["initial_stop_distance"],
+                        )
 
                 if pos is None and rm.can_open_trade():
                     sig = strategy.generate_signal(idx, bars, indicators)
@@ -94,6 +94,7 @@ def run_live(contract_code: str = "RB2705", kline_seconds: int = 3600, init_bala
                                 "entry_price": plan.entry_price,
                                 "stop_price": plan.stop_price,
                                 "tp_price": plan.tp_price,
+                                "initial_stop_distance": plan.stop_distance,
                                 "best_price": plan.entry_price,
                             }
                             print(f"[开仓] {sig} {plan.lots}手 @ {plan.entry_price}, 止损={plan.stop_price}, 止盈={plan.tp_price}")
