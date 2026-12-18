@@ -1,0 +1,59 @@
+# 国内商品期货策略交易系统（Gemini × Cursor 协作工程）
+
+专为国内商品期货（默认预置 **螺纹钢 RB2705、玻璃 FG2705、纯碱 SA2705、焦煤 JM2705、铁矿石 I2705**）打造的模块化策略回测、本金风控与自动条件单辅助工程。核心回测与风控引擎采用**纯 Python 标准库实现**，解压即跑，零依赖报错。
+
+## 一、5 分钟在 Cursor 中快速启动
+
+1. 解压本压缩包，在 **Cursor** 中打开 `futures_quant_system` 文件夹（Cursor 会自动加载 `.cursorrules` 协作规范）。
+2. 打开 Cursor 终端，运行内置样本回测与单元测试：
+   ```bash
+   python run_backtest.py --contract RB2705 --direction short_only
+   python -m unittest discover -s tests -v
+   ```
+3. 生成**文华随身行 / 博易云 / 快期**自动条件单执行方案：
+   ```bash
+   python tools/conditional_order_helper.py --contract RB2705 --equity 100000 --risk-pct 1.5 --app wenhua
+   ```
+
+## 二、AkShare 历史行情与模拟盘（可选）
+
+Python 3.10+，在本目录运行。内置 `sample_rb2705_1h.csv` 只是演示样本，不能代表真实市场。
+下载历史数据时才需要安装可选依赖：
+```bash
+python -m pip install -r requirements.txt
+python tools/fetch_akshare_data.py
+```
+
+默认从 AkShare 的新浪接口获取 **指定月份合约** `RB2705`、`FG2705` 的日线与 60 分钟线，
+写入 `data/{rb2705,fg2705}_{1d,1h}.csv`，列为 `date,open,high,low,close,volume`。
+不拼接主连、不替换内置样本。可用 `--contract FG2705 --period 1h` 单独下载，
+或用 `--output-dir` 指定快照目录。按北京时间过滤未收盘的记录（日线 15:00，小时线按源端结束时间，含夜盘）。
+时间冲突、价格异常或不足 30 根会报错；下载失败请勿把原有文件当作新数据。
+
+示例：统一截至 2026-12-17 北京时间 15:00，分别以 3 万元运行原版反弹做空策略：
+
+```bash
+python tools/fetch_akshare_data.py --through 2026-12-17
+python run_backtest.py --contract RB2705 --capital 30000 --csv data/rb2705_1h.csv --out-csv backtest_trades_rb2705_1h.csv
+python run_backtest.py --contract FG2705 --capital 30000 --csv data/fg2705_1h.csv --out-csv backtest_trades_fg2705_1h.csv
+```
+
+日线将输入和输出文件名中的 `1h` 换为 `1d`。`--through` 只限制截止时间，不保证上游保留全部历史。
+四次回测独立计算，不是组合收益。默认风险预算 1.5%、保证金上限 30%，手数动态计算；
+手续费和滑点为估算，跳空时实际损失可能超出预算。原版使用信号当根收盘价模拟入场，
+先按同根极值更新移动止损再判定触发，不能还原盘中先后顺序；小时线的夏普也沿用日线年化口径。
+做参数比较前应结合逐笔结果复核，不应将回测视为实盘收益。
+
+- **导入真实 CSV 回测**：从文华/博易/天勤导出含 `date,open,high,low,close,volume` 列的 CSV，运行：
+  ```bash
+  python run_backtest.py --contract FG2705 --csv your_fg2705.csv --capital 100000
+  ```
+- **天勤量化 (TqSdk) 模拟盘运行**：另行安装 `python -m pip install tqsdk`，设置环境变量 `TQ_USER`、`TQ_PASSWORD` 后运行：
+  ```bash
+  python live/tqsdk_runner.py
+  ```
+
+## 三、推荐的 Gemini + Cursor 协作指令（直接发给 Cursor Composer）
+
+- **新增策略**：*"请参考 `strategies/rally_short.py`，新增一个 `strategies/boll_rsi.py` 策略，并接入 `run_backtest.py` 和单元测试。"*
+- **参数敏感性网格**：*"请新增 `tools/grid_search.py`，对 `stop_atr_mult` 和 `rsi_threshold` 做样本内外参数稳健性检验，输出最优稳健区间。"*

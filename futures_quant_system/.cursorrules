@@ -1,0 +1,25 @@
+# Cursor AI 协作规范 — 国内商品期货策略交易系统
+
+## 1. 项目定位与分工
+- 本项目用于国内商品期货（上期所 SHFE / 郑商所 CZCE / 大商所 DCE）策略回测、本金风控管理、手机端自动条件单生成（文华随身行 / 博易云 / 快期）以及天勤量化 (TqSdk) 模拟/实盘执行。
+- 协作模式：Gemini 负责策略逻辑设计、风控架构与参数推演；Cursor 负责本地代码迭代、历史数据拉取（AkShare / TqSdk）、回测调优与实盘接口联调。
+
+## 2. 不可违背的本金风控红线 (Hard Invariants)
+修改任何策略或执行代码时，**严禁删除或绕过**以下风控约束：
+1. **以损定仓**：每次开仓必须调用 `core/risk_manager.py` 的 `calc_position_size()`，同时受 `单笔最大亏损 <= risk_pct` 与 `总保证金占用 <= max_margin_pct` 双重上限约束。
+2. **硬止损必设**：禁止无止损裸奔开仓；开仓信号必须同步计算 ATR 硬止损价与目标止盈价。
+3. **连亏熔断**：触发 `max_consec_losses` 后必须进入冷静期或停手，禁止马丁格尔加仓/逆势摊平。
+4. **实盘安全默认**：`live/tqsdk_runner.py` 默认必须使用 `TqSim` 模拟盘；严禁在代码中硬编码期货账号或密码（必须从环境变量读取）。
+
+## 3. 目录结构约定
+- `config/contracts.py`: 交易所合约乘数、最小变动价位、保证金比例、手续费与 TqSdk 合约代码。
+- `core/indicators.py`: 纯 Python 技术指标（无强制第三方依赖）。
+- `core/risk_manager.py`: 仓位计算、ATR 止损/移动止盈与连亏熔断。
+- `strategies/`: 所有新策略继承 `strategies/base.py` 中的 `BaseStrategy`。
+- `engine/backtester.py`: 含滑点、手续费、保证金与回撤统计的回测引擎。
+- `tools/conditional_order_helper.py`: 输出文华随身行 / 博易云 / 快期条件单参数表。
+- `live/tqsdk_runner.py`: 天勤量化模拟/实盘执行脚本。
+
+## 4. 代码风格与测试要求
+- 使用 Python 3.10+ 类型注解 (`dataclass`, `typing`)。
+- 每次新增策略或修改风控逻辑后，必须运行 `python -m unittest discover -s tests` 与 `python run_backtest.py` 验证通过。
