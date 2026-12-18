@@ -11,9 +11,12 @@ class RiskConfig:
     stop_atr_mult: float = 1.8          # ATR 止损倍数
     tp_rr_ratio: float = 2.2            # 目标盈亏比
     use_trailing_stop: bool = True      # 是否启用 ATR 移动跟踪止盈
+    trailing_trigger_r: float = 1.2     # 浮盈达到初始止损距离的倍数后才跟踪
     max_consec_losses: int = 3          # 连续止损熔断阈值
     cooldown_bars: int = 6              # 触发熔断后的冷静期 K 线数
     slippage_ticks: int = 1             # 单边滑点跳数
+    fixed_lots: int | None = None       # 设定后停用百分比手数，改为固定手数
+    max_loss_rmb: float = 500.0         # 固定手数模式下允许的单笔最大止损金额
 
 
 @dataclass
@@ -61,9 +64,14 @@ class RiskManager:
             return 0
         m_rate = margin_rate if margin_rate is not None else self.spec.default_margin_rate
         loss_per_lot = stop_distance * self.spec.multiplier
-        lots_by_risk = math.floor((equity * self.config.risk_per_trade_pct) / loss_per_lot)
         margin_per_lot = entry_price * self.spec.multiplier * m_rate
         lots_by_margin = math.floor((equity * self.config.max_margin_ratio_pct) / margin_per_lot) if margin_per_lot > 0 else 0
+        if self.config.fixed_lots is not None:
+            # 固定手数只接受绝对止损金额和保证金上限，避免 1.5% 百分比预算把 500 元边界单全部滤掉。
+            if self.config.fixed_lots < 1 or loss_per_lot > self.config.max_loss_rmb:
+                return 0
+            return max(0, min(self.config.fixed_lots, lots_by_margin))
+        lots_by_risk = math.floor((equity * self.config.risk_per_trade_pct) / loss_per_lot)
         return max(0, min(lots_by_risk, lots_by_margin))
 
     def build_position_plan(self, equity: float, side: str, raw_price: float, atr_val: float) -> PositionPlan:
@@ -91,11 +99,26 @@ class RiskManager:
             margin_ratio=margin_ratio,
         )
 
-    def update_trailing_stop(self, side: str, current_stop: float, best_price: float, atr_val: float) -> float:
-        if not self.config.use_trailing_stop:
+    def update_trailing_stop(
+        self,
+        side: str,
+        current_stop: float,
+        best_price: float,
+        atr_val: float,
+        entry_price: float,
+        initial_stop_distance: float,
+    ) -> float:
+        """浮盈达到 trigger R 后先收到保本价，再用 ATR 收紧；未达到时保持原止损。"""
+        if not self.config.use_trailing_stop or initial_stop_distance <= 0:
             return current_stop
+        favorable = entry_price - best_price if side == "short" else best_price - entry_price
+        if favorable < self.config.trailing_trigger_r * initial_stop_distance:
+            return current_stop
+        trail = max(self.spec.tick_size * 3, round_to_tick(atr_val * self.config.stop_atr_mult, self.spec.tick_size))
         if side == "short":
-            candidate = round_to_tick(best_price + atr_val * self.config.stop_atr_mult, self.spec.tick_size)
+            atr_stop = round_to_tick(best_price + trail, self.spec.tick_size)
+            candidate = min(entry_price, atr_stop)
             return min(current_stop, candidate)
-        candidate = round_to_tick(best_price - atr_val * self.config.stop_atr_mult, self.spec.tick_size)
+        atr_stop = round_to_tick(best_price - trail, self.spec.tick_size)
+        candidate = max(entry_price, atr_stop)
         return max(current_stop, candidate)

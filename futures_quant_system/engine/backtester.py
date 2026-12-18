@@ -69,7 +69,7 @@ class FuturesBacktester:
         self.risk_config = risk_config
         self.initial_capital = initial_capital
 
-    def run(self, bars: List[Bar]) -> BacktestResult:
+    def run(self, bars: List[Bar], trade_start_index: int = 0) -> BacktestResult:
         indicators = self.strategy.prepare_indicators(bars)
         rm = RiskManager(self.spec, self.risk_config)
 
@@ -83,38 +83,23 @@ class FuturesBacktester:
 
         pos: Optional[Dict] = None
         slip = self.risk_config.slippage_ticks * self.spec.tick_size
+        start = min(max(0, trade_start_index), max(0, len(bars) - 1))
 
         for i, b in enumerate(bars):
             cur_atr = max(self.spec.tick_size * 2, indicators["atr"][i])
 
-            # 1. Manage existing position
+            # 1. 只用上一根收盘后已经确定的止损/止盈检查本根；同根双触发先止损。
             if pos is not None:
-                exit_price: Optional[float] = None
-                reason = ""
-                if pos["side"] == "short":
-                    pos["best_price"] = min(pos["best_price"], b.low)
-                    pos["stop_price"] = rm.update_trailing_stop("short", pos["stop_price"], pos["best_price"], cur_atr)
-                    if b.high >= pos["stop_price"]:
-                        exit_price = round_to_tick(pos["stop_price"] + slip, self.spec.tick_size)
-                        reason = "移动止盈" if pos["stop_price"] < pos["entry_price"] else "ATR止损"
-                    elif b.low <= pos["tp_price"]:
-                        exit_price = round_to_tick(pos["tp_price"] + slip, self.spec.tick_size)
-                        reason = "目标止盈"
-                    elif i == len(bars) - 1:
-                        exit_price = b.close
-                        reason = "期末平仓"
-                else:
-                    pos["best_price"] = max(pos["best_price"], b.high)
-                    pos["stop_price"] = rm.update_trailing_stop("long", pos["stop_price"], pos["best_price"], cur_atr)
-                    if b.low <= pos["stop_price"]:
-                        exit_price = round_to_tick(pos["stop_price"] - slip, self.spec.tick_size)
-                        reason = "移动止盈" if pos["stop_price"] > pos["entry_price"] else "ATR止损"
-                    elif b.high >= pos["tp_price"]:
-                        exit_price = round_to_tick(pos["tp_price"] - slip, self.spec.tick_size)
-                        reason = "目标止盈"
-                    elif i == len(bars) - 1:
-                        exit_price = b.close
-                        reason = "期末平仓"
+                exit_price, reason = self._exit_on_bar(pos, b, i == len(bars) - 1, slip)
+                if exit_price is None:
+                    if pos["side"] == "short":
+                        pos["best_price"] = min(pos["best_price"], b.low)
+                    else:
+                        pos["best_price"] = max(pos["best_price"], b.high)
+                    pos["stop_price"] = rm.update_trailing_stop(
+                        pos["side"], pos["stop_price"], pos["best_price"], cur_atr,
+                        pos["entry_price"], pos["initial_stop_distance"],
+                    )
 
                 if exit_price is not None:
                     direction = 1 if pos["side"] == "long" else -1
@@ -138,8 +123,8 @@ class FuturesBacktester:
                     )
                     pos = None
 
-            # 2. Entry signals
-            if pos is None and i < len(bars) - 1:
+            # 2. Entry signals。入场当根不再用本根极值移动止损。
+            if pos is None and start <= i < len(bars) - 1:
                 if rm.can_open_trade():
                     sig = self.strategy.generate_signal(i, bars, indicators)
                     if sig is not None:
@@ -152,10 +137,14 @@ class FuturesBacktester:
                                 "entry_price": plan.entry_price,
                                 "stop_price": plan.stop_price,
                                 "tp_price": plan.tp_price,
+                                "initial_stop_price": plan.stop_price,
+                                "initial_stop_distance": plan.stop_distance,
                                 "best_price": plan.entry_price,
                             }
 
-            # 3. Mark-to-market equity
+            # 3. Mark-to-market equity。预热区间不进入绩效曲线。
+            if i < start:
+                continue
             mtm = equity
             if pos is not None:
                 direction = 1 if pos["side"] == "long" else -1
@@ -207,6 +196,30 @@ class FuturesBacktester:
             trades=trades,
             equity_curve=equity_curve,
         )
+
+    def _exit_on_bar(self, pos: Dict, bar: Bar, is_last: bool, slip: float) -> tuple[Optional[float], str]:
+        tick = self.spec.tick_size
+        if pos["side"] == "short":
+            stop_hit = bar.high >= pos["stop_price"]
+            tp_hit = bar.low <= pos["tp_price"]
+            if stop_hit:
+                price = round_to_tick(pos["stop_price"] + slip, tick)
+                reason = "移动止盈" if pos["stop_price"] < pos["initial_stop_price"] else "ATR止损"
+                return price, reason
+            if tp_hit:
+                return round_to_tick(pos["tp_price"] + slip, tick), "目标止盈"
+        else:
+            stop_hit = bar.low <= pos["stop_price"]
+            tp_hit = bar.high >= pos["tp_price"]
+            if stop_hit:
+                price = round_to_tick(pos["stop_price"] - slip, tick)
+                reason = "移动止盈" if pos["stop_price"] > pos["initial_stop_price"] else "ATR止损"
+                return price, reason
+            if tp_hit:
+                return round_to_tick(pos["tp_price"] - slip, tick), "目标止盈"
+        if is_last:
+            return bar.close, "期末平仓"
+        return None, ""
 
 
 def export_trades_csv(trades: List[TradeRecord], out_path: str | Path) -> None:

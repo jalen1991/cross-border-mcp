@@ -1,7 +1,22 @@
 from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta
 from typing import Dict, List, Optional
 from core.indicators import calc_atr, calc_ema, calc_rsi
 from strategies.base import Bar, BaseStrategy
+
+
+def bar_session_date(stamp: str) -> date:
+    """15:00 及以前归入当日；夜盘归入下一交易日，周末顺延到周一。"""
+    text = stamp.strip().replace("T", " ")
+    if " " not in text:
+        return date.fromisoformat(text[:10])
+    moment = datetime.fromisoformat(text)
+    if moment.time() <= time(15, 0):
+        return moment.date()
+    nxt = moment.date() + timedelta(days=1)
+    while nxt.weekday() >= 5:
+        nxt += timedelta(days=1)
+    return nxt
 
 
 @dataclass
@@ -11,15 +26,17 @@ class RallyShortParams:
     slow_ema_period: int = 20
     rsi_threshold: float = 60.0
     atr_period: int = 14
+    trend_slope_lookback: int = 5
+    use_daily_filter: bool = True
+    daily_ema_period: int = 20
     direction: str = "short_only"  # 'short_only' | 'both' | 'long_only'
 
 
 class RallyShortStrategy(BaseStrategy):
     """
-    反弹高空策略 (Rally-Short in Downtrend):
-    1. 大周期 EMA 判定空头趋势 (close < EMA_trend)。
-    2. 前一根 K 线出现反抽超买 (RSI >= threshold 或最高价触及短期均线压制)。
-    3. 当前 K 线承压收跌确认回落 (close < prev_close)，发出做空信号。
+    反弹高空策略：
+    空头趋势（收盘低于 EMA60 且 EMA60 向下）、前 1～2 根触及 EMA20 且 RSI 超买、
+    当前收阴并跌破前低或实体转弱，且确认 K 线成交量不低于前一根。小时线可再用上一交易日 EMA20 过滤。
     """
 
     name = "rally_short"
@@ -31,30 +48,100 @@ class RallyShortStrategy(BaseStrategy):
         closes = [b.close for b in bars]
         highs = [b.high for b in bars]
         lows = [b.low for b in bars]
+        daily_short, daily_long = self._daily_direction(bars)
         return {
             "ema_trend": calc_ema(closes, self.params.trend_ma_period),
             "ema_slow": calc_ema(closes, self.params.slow_ema_period),
             "rsi": calc_rsi(closes, self.params.rsi_period),
             "atr": calc_atr(highs, lows, closes, self.params.atr_period),
+            "daily_short_ok": daily_short,
+            "daily_long_ok": daily_long,
         }
 
+    def _daily_direction(self, bars: List[Bar]) -> tuple[List[bool], List[bool]]:
+        n = len(bars)
+        allow_short = [not self.params.use_daily_filter] * n
+        allow_long = [not self.params.use_daily_filter] * n
+        if not self.params.use_daily_filter or not any(" " in b.date or "T" in b.date for b in bars):
+            return [True] * n, [True] * n
+        sessions: List[tuple[date, float]] = []
+        keys: List[date] = []
+        for bar in bars:
+            key = bar_session_date(bar.date)
+            keys.append(key)
+            if not sessions or sessions[-1][0] != key:
+                sessions.append((key, bar.close))
+            else:
+                sessions[-1] = (key, bar.close)
+        closes = [close for _, close in sessions]
+        ema = calc_ema(closes, self.params.daily_ema_period)
+        index = {key: i for i, (key, _) in enumerate(sessions)}
+        period = self.params.daily_ema_period
+        for i, key in enumerate(keys):
+            prev = index[key] - 1
+            if prev < period - 1:
+                continue
+            allow_short[i] = closes[prev] < ema[prev]
+            allow_long[i] = closes[prev] > ema[prev]
+        return allow_short, allow_long
+
     def generate_signal(self, idx: int, bars: List[Bar], indicators: Dict[str, List[float]]) -> Optional[str]:
-        if idx < max(20, min(self.params.trend_ma_period, len(bars) // 4)):
+        lookback = self.params.trend_slope_lookback
+        if idx < max(self.params.trend_ma_period, lookback, 2):
             return None
-        b = bars[idx]
+        bar = bars[idx]
         prev = bars[idx - 1]
-        ema_trend = indicators["ema_trend"][idx]
-        ema_slow_prev = indicators["ema_slow"][idx - 1]
-        rsi_prev = indicators["rsi"][idx - 1]
-
+        trend_now = indicators["ema_trend"][idx]
+        trend_then = indicators["ema_trend"][idx - lookback]
         signal: Optional[str] = None
-        if b.close < ema_trend and (rsi_prev >= self.params.rsi_threshold or prev.high >= ema_slow_prev) and b.close < prev.close:
+        if self._short_setup(idx, bar, prev, bars, indicators, trend_now, trend_then):
             signal = "short"
-        elif b.close > ema_trend and (rsi_prev <= (100.0 - self.params.rsi_threshold) or prev.low <= ema_slow_prev) and b.close > prev.close:
+        elif self._long_setup(idx, bar, prev, bars, indicators, trend_now, trend_then):
             signal = "long"
-
         if signal == "long" and self.params.direction == "short_only":
             return None
         if signal == "short" and self.params.direction == "long_only":
             return None
         return signal
+
+    def _short_setup(self, idx, bar, prev, bars, indicators, trend_now, trend_then) -> bool:
+        touched = self._touched(idx - 1, bars, indicators, above=True) or self._touched(idx - 2, bars, indicators, above=True)
+        hot = indicators["rsi"][idx - 1] >= self.params.rsi_threshold or indicators["rsi"][idx - 2] >= self.params.rsi_threshold
+        bearish = bar.close < bar.open
+        weakened = bar.close < prev.low or abs(bar.close - bar.open) < abs(prev.close - prev.open)
+        volume_ok = bar.volume >= prev.volume
+        return (
+            bar.close < trend_now
+            and trend_now < trend_then
+            and touched
+            and hot
+            and bearish
+            and weakened
+            and volume_ok
+            and bool(indicators["daily_short_ok"][idx])
+        )
+
+    def _long_setup(self, idx, bar, prev, bars, indicators, trend_now, trend_then) -> bool:
+        touched = self._touched(idx - 1, bars, indicators, above=False) or self._touched(idx - 2, bars, indicators, above=False)
+        cold_level = 100.0 - self.params.rsi_threshold
+        cold = indicators["rsi"][idx - 1] <= cold_level or indicators["rsi"][idx - 2] <= cold_level
+        bullish = bar.close > bar.open
+        strengthened = bar.close > prev.high or abs(bar.close - bar.open) < abs(prev.close - prev.open)
+        volume_ok = bar.volume >= prev.volume
+        return (
+            bar.close > trend_now
+            and trend_now > trend_then
+            and touched
+            and cold
+            and bullish
+            and strengthened
+            and volume_ok
+            and bool(indicators["daily_long_ok"][idx])
+        )
+
+    @staticmethod
+    def _touched(idx: int, bars: List[Bar], indicators: Dict[str, List[float]], above: bool) -> bool:
+        if idx < 0:
+            return False
+        ema = indicators["ema_slow"][idx]
+        return bars[idx].high >= ema if above else bars[idx].low <= ema
