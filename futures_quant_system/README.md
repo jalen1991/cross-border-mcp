@@ -56,6 +56,15 @@ python tools/walk_forward.py --csv data/rb2705_1h.csv
 
 `data/rb2705_60m.csv` 存在时会优先使用。工具在 2026 年 5–9 月筛选参数，再原样用于 2026 年 10–12 月的 1 跳和 2 跳测试。
 
+锁定参数后的诊断不再搜索新参数：
+
+```bash
+python tools/signal_funnel.py --csv data/rb2705_60m.csv
+python tools/blind_validation.py --refresh
+```
+
+漏斗按 60 分钟趋势、日线过滤、反抽与 RSI、收阴转弱、500 元止损五层统计。盲测使用止损 1.8 倍 ATR、RSI 55、跟踪门槛 1.2R、固定 1 手和 500 元上限。新浪 `RB0` 的 60 分钟接口大约只有 1000 根；`rb_main_60m.csv` 是近两年月份合约按上一交易日成交量、并且只向更远月份切换拼成的不复权序列，和原始 `RB0` 分开列出。
+
 - **导入真实 CSV 回测**：从文华/博易/天勤导出含 `date,open,high,low,close,volume` 列的 CSV，运行：
   ```bash
   python run_backtest.py --contract FG2705 --csv your_fg2705.csv --capital 100000

@@ -104,22 +104,33 @@ class RallyShortStrategy(BaseStrategy):
             return None
         return signal
 
-    def _short_setup(self, idx, bar, prev, bars, indicators, trend_now, trend_then) -> bool:
-        touched = self._touched(idx - 1, bars, indicators, above=True) or self._touched(idx - 2, bars, indicators, above=True)
-        hot = indicators["rsi"][idx - 1] >= self.params.rsi_threshold or indicators["rsi"][idx - 2] >= self.params.rsi_threshold
+    def components(self, idx: int, bars: List[Bar], indicators: Dict[str, List[float]]) -> Dict[str, bool]:
+        """与做空开仓完全相同的分层条件，供漏斗诊断复用，避免另写一套规则。"""
+        bar = bars[idx]
+        prev = bars[idx - 1]
+        lookback = self.params.trend_slope_lookback
+        trend_now = indicators["ema_trend"][idx]
+        trend_then = indicators["ema_trend"][idx - lookback]
+        pressure = self._touched(idx - 1, bars, indicators, above=True) or self._touched(idx - 2, bars, indicators, above=True)
+        rsi_hot = indicators["rsi"][idx - 1] >= self.params.rsi_threshold or indicators["rsi"][idx - 2] >= self.params.rsi_threshold
         bearish = bar.close < bar.open
         weakened = bar.close < prev.low or abs(bar.close - bar.open) < abs(prev.close - prev.open)
         volume_ok = bar.volume >= prev.volume
-        return (
-            bar.close < trend_now
-            and trend_now < trend_then
-            and touched
-            and hot
-            and bearish
-            and weakened
-            and volume_ok
-            and bool(indicators["daily_short_ok"][idx])
-        )
+        return {
+            "trend": bar.close < trend_now and trend_now < trend_then,
+            "daily": bool(indicators["daily_short_ok"][idx]),
+            "pressure": pressure,
+            "rsi": rsi_hot,
+            "pressure_rsi": pressure and rsi_hot,
+            "bearish": bearish,
+            "weakened": weakened,
+            "volume_ok": volume_ok,
+            "confirm": bearish and weakened and volume_ok,
+        }
+
+    def _short_setup(self, idx, bar, prev, bars, indicators, trend_now, trend_then) -> bool:
+        flags = self.components(idx, bars, indicators)
+        return flags["trend"] and flags["daily"] and flags["pressure_rsi"] and flags["confirm"]
 
     def _long_setup(self, idx, bar, prev, bars, indicators, trend_now, trend_then) -> bool:
         touched = self._touched(idx - 1, bars, indicators, above=False) or self._touched(idx - 2, bars, indicators, above=False)

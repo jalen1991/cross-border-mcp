@@ -2,4 +2,5 @@ __pycache__/
 .venv/
 backtest_trades*.csv
 data/*.csv
+data/stitch_cache/
 !data/sample_rb2705_1h.csv
