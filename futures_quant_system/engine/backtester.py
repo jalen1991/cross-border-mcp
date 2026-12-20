@@ -1,9 +1,10 @@
 import csv
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 from config.contracts import ContractSpec
+from core.fundamental_filter import FundamentalFilter, reason_code
 from core.indicators import round_to_tick
 from core.risk_manager import RiskConfig, RiskManager
 from strategies.base import Bar, BaseStrategy
@@ -39,6 +40,9 @@ class BacktestResult:
     total_fees: float
     trades: List[TradeRecord]
     equity_curve: List[float]
+    fundamental_blocks: int = 0
+    fundamental_missing: int = 0
+    fundamental_block_reasons: Dict[str, int] = field(default_factory=dict)
 
 
 def load_bars_from_csv(csv_path: str | Path) -> List[Bar]:
@@ -63,11 +67,19 @@ def load_bars_from_csv(csv_path: str | Path) -> List[Bar]:
 
 
 class FuturesBacktester:
-    def __init__(self, spec: ContractSpec, strategy: BaseStrategy, risk_config: RiskConfig, initial_capital: float = 100000.0):
+    def __init__(
+        self,
+        spec: ContractSpec,
+        strategy: BaseStrategy,
+        risk_config: RiskConfig,
+        initial_capital: float = 100000.0,
+        fundamental_filter: Optional[FundamentalFilter] = None,
+    ):
         self.spec = spec
         self.strategy = strategy
         self.risk_config = risk_config
         self.initial_capital = initial_capital
+        self.fundamental_filter = fundamental_filter
 
     def run(self, bars: List[Bar], trade_start_index: int = 0) -> BacktestResult:
         indicators = self.strategy.prepare_indicators(bars)
@@ -80,6 +92,9 @@ class FuturesBacktester:
         total_fees = 0.0
         trades: List[TradeRecord] = []
         equity_curve: List[float] = []
+        fundamental_blocks = 0
+        fundamental_missing = 0
+        block_reasons: Dict[str, int] = {}
 
         pos: Optional[Dict] = None
         slip = self.risk_config.slippage_ticks * self.spec.tick_size
@@ -129,7 +144,16 @@ class FuturesBacktester:
                     sig = self.strategy.generate_signal(i, bars, indicators)
                     if sig is not None:
                         plan = rm.build_position_plan(equity, sig, b.close, cur_atr)
-                        if plan.lots >= 1:
+                        allowed = True
+                        if plan.lots >= 1 and sig == "short" and self.fundamental_filter is not None:
+                            allowed, why = self.fundamental_filter.allow_short(b.date, b.close)
+                            code = reason_code(why)
+                            if code == "missing_data":
+                                fundamental_missing += 1
+                            if not allowed:
+                                fundamental_blocks += 1
+                                block_reasons[code] = block_reasons.get(code, 0) + 1
+                        if plan.lots >= 1 and allowed:
                             pos = {
                                 "side": sig,
                                 "lots": plan.lots,
@@ -195,6 +219,9 @@ class FuturesBacktester:
             total_fees=total_fees,
             trades=trades,
             equity_curve=equity_curve,
+            fundamental_blocks=fundamental_blocks,
+            fundamental_missing=fundamental_missing,
+            fundamental_block_reasons=block_reasons,
         )
 
     def _exit_on_bar(self, pos: Dict, bar: Bar, is_last: bool, slip: float) -> tuple[Optional[float], str]:

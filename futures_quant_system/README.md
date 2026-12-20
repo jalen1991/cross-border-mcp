@@ -65,6 +65,20 @@ python tools/blind_validation.py --refresh
 
 漏斗按 60 分钟趋势、日线过滤、反抽与 RSI、收阴转弱、500 元止损五层统计。盲测使用止损 1.8 倍 ATR、RSI 55、跟踪门槛 1.2R、固定 1 手和 500 元上限。新浪 `RB0` 的 60 分钟接口大约只有 1000 根；`rb_main_60m.csv` 是近两年月份合约按上一交易日成交量、并且只向更远月份切换拼成的不复权序列，和原始 `RB0` 分开列出。
 
+### 可选：产业基本面红绿灯
+
+默认关闭，关闭时报告和成交明细与之前完全相同。打开后，只在风控已批准开空时再检查一次基本面，不改变信号、手数或止损：
+
+```bash
+cp data/fundamentals_rb_template.csv data/fundamentals_rb.csv   # 填入每周现货、库存、现金成本
+python run_backtest.py --csv data/rb2705_60m.csv --capital 30000 --rsi-threshold 55 --use-fundamentals
+python live/tqsdk_runner.py --use-fundamentals
+```
+
+以下任一条件成立就拦截开空：基差率 `(现货-期货)/期货` 超过 6%；期货低于现金成本的 95%；连续去库至少 3 周且基差率超过 3%。
+每根 K 线只使用发布时间不晚于该 K 线时间的最近一条记录。`date` 只写日期时按当天 15:00 后可用；盘中发布的数据请写到具体时刻。
+没有 CSV、该时间之前没有记录，或某条规则缺字段时，放行并记为 `missing_data`。报告会列出红灯拦截次数和缺数据放行次数。
+
 - **导入真实 CSV 回测**：从文华/博易/天勤导出含 `date,open,high,low,close,volume` 列的 CSV，运行：
   ```bash
   python run_backtest.py --contract FG2705 --csv your_fg2705.csv --capital 100000

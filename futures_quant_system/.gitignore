@@ -4,3 +4,4 @@ backtest_trades*.csv
 data/*.csv
 data/stitch_cache/
 !data/sample_rb2705_1h.csv
+!data/fundamentals_*_template.csv

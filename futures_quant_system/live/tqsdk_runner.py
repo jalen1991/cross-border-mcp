@@ -6,19 +6,36 @@
 - 所有开仓手数与止损位均强制经过 RiskManager 审核。
 """
 
+import argparse
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config.contracts import get_contract
+from core.fundamental_filter import FundamentalFilter
 from core.risk_manager import RiskConfig, RiskManager
 from strategies.base import Bar
 from strategies.rally_short import RallyShortParams, RallyShortStrategy
 
+BEIJING = timezone(timedelta(hours=8))
 
-def run_live(contract_code: str = "RB2705", kline_seconds: int = 3600, init_balance: float = 100000.0) -> None:
+
+def bar_close_time(start_ns: int, kline_seconds: int) -> datetime:
+    """TqSdk 的 K 线时间是开始时刻（UTC 纳秒），基本面只能看收盘时已发布的数据。"""
+    start = datetime.fromtimestamp(int(start_ns) / 1e9, tz=timezone.utc)
+    return (start + timedelta(seconds=kline_seconds)).astimezone(BEIJING).replace(tzinfo=None)
+
+
+def run_live(
+    contract_code: str = "RB2705",
+    kline_seconds: int = 3600,
+    init_balance: float = 100000.0,
+    fundamentals: Optional[FundamentalFilter] = None,
+) -> None:
     try:
         from tqsdk import TqApi, TqAuth, TqSim, TargetPosTask
     except ImportError as exc:
@@ -56,6 +73,7 @@ def run_live(contract_code: str = "RB2705", kline_seconds: int = 3600, init_bala
                     )
                     for row in klines.iloc[:-1].itertuples()
                 ]
+                closed_at = bar_close_time(klines.iloc[-2].datetime, kline_seconds)
                 indicators = strategy.prepare_indicators(bars)
                 idx = len(bars) - 1
                 last_bar = bars[idx]
@@ -85,7 +103,11 @@ def run_live(contract_code: str = "RB2705", kline_seconds: int = 3600, init_bala
                     sig = strategy.generate_signal(idx, bars, indicators)
                     if sig is not None:
                         plan = rm.build_position_plan(float(account.balance), sig, last_bar.close, cur_atr)
-                        if plan.lots >= 1:
+                        allowed = True
+                        if plan.lots >= 1 and sig == "short" and fundamentals is not None:
+                            allowed, why = fundamentals.allow_short(closed_at, last_bar.close)
+                            print(f"[基本面] {closed_at:%Y-%m-%d %H:%M} {'放行' if allowed else '红灯拦截'}：{why}")
+                        if plan.lots >= 1 and allowed:
                             vol = plan.lots if sig == "long" else -plan.lots
                             target_pos.set_target_volume(vol)
                             pos = {
@@ -102,5 +124,23 @@ def run_live(contract_code: str = "RB2705", kline_seconds: int = 3600, init_bala
         api.close()
 
 
+def main() -> None:
+    parser = argparse.ArgumentParser(description="TqSim 模拟盘运行入口")
+    parser.add_argument("--contract", default="RB2705")
+    parser.add_argument("--use-fundamentals", action="store_true", help="开空前用 data/fundamentals_<品种>.csv 做基本面红绿灯过滤")
+    parser.add_argument("--fundamentals-csv", type=Path, help="基本面快照 CSV；默认 data/fundamentals_<品种>.csv")
+    args = parser.parse_args()
+    fundamentals = None
+    if args.use_fundamentals:
+        try:
+            fundamentals = FundamentalFilter.from_csv(args.contract, args.fundamentals_csv)
+        except ValueError as exc:
+            parser.error(f"基本面 CSV 无效：{exc}")
+        print(f"[基本面] {fundamentals.source}，{len(fundamentals.snapshots)} 条快照")
+    elif args.fundamentals_csv is not None:
+        parser.error("--fundamentals-csv 需要同时传入 --use-fundamentals")
+    run_live(args.contract, fundamentals=fundamentals)
+
+
 if __name__ == "__main__":
-    run_live()
+    main()

@@ -4,6 +4,7 @@
 import argparse
 from pathlib import Path
 from config.contracts import get_contract
+from core.fundamental_filter import FundamentalFilter
 from core.risk_manager import RiskConfig
 from engine.backtester import FuturesBacktester, export_trades_csv, load_bars_from_csv
 from strategies.rally_short import RallyShortParams, RallyShortStrategy
@@ -22,6 +23,8 @@ def main() -> None:
     parser.add_argument("--rsi-threshold", type=float, default=60.0, help="反抽 RSI 阈值")
     parser.add_argument("--no-daily-filter", action="store_true", help="关闭由小时线重采样的日线方向过滤")
     parser.add_argument("--direction", choices=["short_only", "both", "long_only"], default="short_only", help="交易方向")
+    parser.add_argument("--use-fundamentals", action="store_true", help="开空前用 data/fundamentals_<品种>.csv 做基本面红绿灯过滤")
+    parser.add_argument("--fundamentals-csv", type=Path, help="基本面快照 CSV；默认 data/fundamentals_<品种>.csv")
     parser.add_argument("--out-csv", default="backtest_trades.csv", help="成交明细输出 CSV 路径")
     args = parser.parse_args()
 
@@ -44,7 +47,16 @@ def main() -> None:
         trailing_trigger_r=args.trailing_trigger_r,
     )
 
-    engine = FuturesBacktester(spec, strategy, risk_cfg, initial_capital=args.capital)
+    fundamentals = None
+    if args.use_fundamentals:
+        try:
+            fundamentals = FundamentalFilter.from_csv(spec.code, args.fundamentals_csv)
+        except ValueError as exc:
+            parser.error(f"基本面 CSV 无效：{exc}")
+    elif args.fundamentals_csv is not None:
+        parser.error("--fundamentals-csv 需要同时传入 --use-fundamentals")
+
+    engine = FuturesBacktester(spec, strategy, risk_cfg, initial_capital=args.capital, fundamental_filter=fundamentals)
     res = engine.run(bars)
     export_trades_csv(res.trades, args.out_csv)
 
@@ -58,6 +70,12 @@ def main() -> None:
     print(f"最大回撤     : -{res.max_drawdown_pct:.2f}% (¥{res.max_drawdown_amt:,.0f})")
     print(f"胜率 / 笔数  : {res.win_rate_pct:.1f}% ({res.trade_count} 笔, 熔断 {res.breaker_triggers} 次)")
     print(f"利润因子/盈亏比: PF={res.profit_factor:.2f} | R:R={res.payoff_ratio:.2f}:1 | Sharpe={res.sharpe_ratio:.2f}")
+    if fundamentals is not None:
+        source = fundamentals.source.name if fundamentals.source else "未指定"
+        loaded = f"{len(fundamentals.snapshots)} 条快照" if fundamentals.snapshots else "未找到可用快照，全部按缺数据放行"
+        detail = "、".join(f"{code} {count} 次" for code, count in sorted(res.fundamental_block_reasons.items()))
+        print(f"基本面过滤   : {source}（{loaded}）")
+        print(f"基本面红灯拦截次数: {res.fundamental_blocks}{f'（{detail}）' if detail else ''} | 缺数据放行 {res.fundamental_missing} 次")
     print(f"成交明细已导出: {args.out_csv}")
     print("==================================================================")
 
