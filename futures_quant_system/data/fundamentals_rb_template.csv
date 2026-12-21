@@ -1,0 +1,11 @@
+date,symbol,spot_price,futures_price,inventory,cash_cost,consecutive_destock_weeks
+# 螺纹钢基本面模板。复制为 data/fundamentals_rb.csv 后逐行填写，表头不要改。
+# date: 数据发布时间，严格升序。只写日期按当日 15:00 后可用；盘中已发布可写 2026-12-18 10:30:00。
+# symbol: RB 或 RB2705。spot_price: 现货价（元/吨），如上海 HRB400E 20mm。
+# futures_price: 记录时的期货参考价，仅作留档；过滤时使用回测 K 线收盘价。
+# inventory: 库存（万吨），如五大品种螺纹总库存。cash_cost: 现金成本（元/吨）。
+# consecutive_destock_weeks: 截至该期连续去库周数，没去库填 0。
+# 未知字段留空：相关规则会跳过，并记为 missing_data 放行。
+# 以下示例行带 # 不会被读取，数值仅为格式示意，不是真实数据：
+# 2026-12-11,RB,3180,2990,520.5,3050,0
+# 2026-12-18 16:00:00,RB,3170,2965,505.2,3040,1
