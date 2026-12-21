@@ -87,6 +87,10 @@ python live/tqsdk_runner.py --use-fundamentals
   ```bash
   python live/tqsdk_runner.py
   ```
+  账号和密码只从这两个环境变量读取。在 Cursor 云端运行时，请配置到 Dashboard 的 Secrets，不要写进代码或聊天。
+  模拟盘使用与回测相同的锁定参数：止损 1.8 倍 ATR、RSI 55、跟踪门槛 1.2R、固定 1 手、单笔上限 500 元、TqSim 资金 3 万元。
+  K 线时间会换算成北京时间收盘时刻，与回测 CSV 口径一致，日线 EMA20 滤网据此划分交易日；启动时读取 1000 根历史 K 线预热指标。
+  TqSdk 小时线的切分方式可能与新浪不同，同一时段的信号仍需在模拟盘里对照核实。
 
 ## 三、推荐的 Gemini + Cursor 协作指令（直接发给 Cursor Composer）
 
